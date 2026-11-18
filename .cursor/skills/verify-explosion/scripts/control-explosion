@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# control-explosion — harness for the verify-explosion skill.
+# Serves the static export in out/ over plain HTTP and asserts on real pages.
+# Only stdlib tools: bash, python3, curl. Never touches secrets.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$SKILL_DIR/../../.." && pwd)"
+STATE_BASE="${EXPLOSION_STATE_BASE:-/tmp/explosion-verify}"
+RUN_ID="${EXPLOSION_RUN_ID:-$$}"
+DEFAULT_PORT_BASE=8321
+
+usage() {
+  cat >&2 <<'EOF'
+usage: control-explosion <launch|doctor|check|snapshot|stop> [options]
+
+  launch [--port N] [--dir out] [--run-id ID]   serve the static export, print base URL
+  doctor [--run-id ID]                           read-only health check
+  check <path> <pattern>... [--run-id ID]        assert 200 + literal patterns in body
+  snapshot <path> --out <prefix> [--run-id ID]   save headers + body evidence
+  stop [--run-id ID]                             kill only this run's server
+
+Run id may also come from $EXPLOSION_RUN_ID. State lives in /tmp/explosion-verify/<run-id>/.
+Artifacts written by snapshot are never removed by stop.
+EOF
+  exit 2
+}
+
+state_dir_for() { printf '%s/%s' "$STATE_BASE" "$1"; }
+
+port_free() { ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1/" 2>/dev/null; }
+
+pick_port() {
+  local p="$DEFAULT_PORT_BASE"
+  while ! port_free "$p"; do p=$((p + 1)); done
+  printf '%s' "$p"
+}
+
+cmd_launch() {
+  local port="" dir="out" run_id="$RUN_ID"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      --dir) dir="$2"; shift 2 ;;
+      --run-id) run_id="$2"; shift 2 ;;
+      *) echo "launch: unknown arg $1" >&2; exit 2 ;;
+    esac
+  done
+  local serve_dir="$REPO_ROOT/$dir"
+  [[ -d "$serve_dir" ]] || { echo "launch: directory not found: $serve_dir" >&2; exit 1; }
+  [[ -f "$serve_dir/index.html" ]] || { echo "launch: no index.html in $serve_dir (run npm run build?)" >&2; exit 1; }
+  local sd; sd="$(state_dir_for "$run_id")"
+  mkdir -p "$sd/artifacts"
+  if [[ -f "$sd/pid" ]] && kill -0 "$(cat "$sd/pid")" 2>/dev/null; then
+    echo "launch: run $run_id already has a live server (stop it first)" >&2; exit 1
+  fi
+  if [[ -z "$port" ]]; then port="$(pick_port)"; fi
+  if ! port_free "$port"; then echo "launch: port $port already in use (not ours)" >&2; exit 1; fi
+  # Bind to 127.0.0.1 only; verification traffic never leaves the machine.
+  nohup python3 -m http.server "$port" --bind 127.0.0.1 --directory "$serve_dir" \
+    >"$sd/server.log" 2>&1 &
+  local pid=$!
+  echo "$pid" >"$sd/pid"; echo "$port" >"$sd/port"
+  printf 'http://127.0.0.1:%s' "$port" >"$sd/url"
+  local url; url="$(cat "$sd/url")"
+  for _ in $(seq 1 50); do
+    if curl -s -o /dev/null --max-time 2 "$url/"; then break; fi
+    sleep 0.2
+  done
+  curl -s -o /dev/null --max-time 5 "$url/" \
+    || { echo "launch: server did not answer at $url" >&2; kill "$pid" 2>/dev/null || true; exit 1; }
+  echo "run_id=$run_id"
+  echo "url=$url"
+  echo "pid=$pid (state: $sd)"
+}
+
+load_run() {
+  local run_id="$1"
+  local sd; sd="$(state_dir_for "$run_id")"
+  [[ -f "$sd/url" && -f "$sd/pid" && -f "$sd/port" ]] \
+    || { echo "doctor: no launched instance for run $run_id (state missing in $sd)" >&2; return 1; }
+  RUN_URL="$(cat "$sd/url")"; RUN_PID="$(cat "$sd/pid")"; RUN_PORT="$(cat "$sd/port")"
+}
+
+cmd_doctor() {
+  local run_id="$RUN_ID"
+  while [[ $# -gt 0 ]]; do case "$1" in --run-id) run_id="$2"; shift 2 ;; *) echo "doctor: unknown arg $1" >&2; exit 2 ;; esac; done
+  load_run "$run_id" || exit 1
+  kill -0 "$RUN_PID" 2>/dev/null || { echo "doctor: FAIL process $RUN_PID not alive" >&2; exit 1; }
+  echo "doctor: process $RUN_PID alive"
+  local owner; owner="$(lsof -a -iTCP:"$RUN_PORT" -sTCP:LISTEN -t 2>/dev/null | tr '\n' ' ' || true)"
+  if [[ -n "$owner" ]] && [[ "$owner" != *"$RUN_PID"* ]]; then
+    echo "doctor: FAIL port $RUN_PORT owned by [$owner], not our pid $RUN_PID" >&2; exit 1
+  fi
+  echo "doctor: port $RUN_PORT not owned by anyone else"
+  local body; body="$(curl -s --max-time 10 -w '\n%{http_code}' "$RUN_URL/")" \
+    || { echo "doctor: FAIL base URL $RUN_URL unreachable" >&2; exit 1; }
+  local code; code="$(printf '%s' "$body" | tail -n 1)"
+  [[ "$code" == "200" ]] || { echo "doctor: FAIL GET / returned HTTP $code" >&2; exit 1; }
+  printf '%s' "$body" | grep -q "Explosion.fun — A lab for things worth making" \
+    || { echo "doctor: FAIL homepage title mismatch (wrong instance or stale build?)" >&2; exit 1; }
+  echo "doctor: GET / -> 200 with expected homepage title"
+  echo "doctor: repo_sha=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "doctor: OK run=$run_id url=$RUN_URL"
+}
+
+cmd_check() {
+  local run_id="$RUN_ID"
+  local args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in --run-id) run_id="$2"; shift 2 ;; *) args+=("$1"); shift ;; esac
+  done
+  [[ ${#args[@]} -ge 2 ]] || { echo "usage: control-explosion check <path> <pattern>..." >&2; exit 2; }
+  local path="${args[0]}"
+  load_run "$run_id" || exit 1
+  local tmp; tmp="$(mktemp)"
+  local code; code="$(curl -s --max-time 15 -o "$tmp" -w '%{http_code}' "$RUN_URL$path")" \
+    || { echo "check: FAIL $path unreachable" >&2; rm -f "$tmp"; exit 1; }
+  [[ "$code" == "200" ]] || { echo "check: FAIL GET $path -> HTTP $code" >&2; rm -f "$tmp"; exit 1; }
+  echo "check: GET $path -> 200"
+  local pat
+  for pat in "${args[@]:1}"; do
+    if grep -qF -- "$pat" "$tmp"; then
+      echo "check: found: $pat"
+    else
+      echo "check: FAIL pattern absent: $pat" >&2; rm -f "$tmp"; exit 1
+    fi
+  done
+  rm -f "$tmp"
+  echo "check: OK $path"
+}
+
+cmd_snapshot() {
+  local run_id="$RUN_ID" path="" out=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      --out) out="$2"; shift 2 ;;
+      *) [[ -z "$path" ]] && { path="$1"; shift; continue; }; echo "snapshot: unknown arg $1" >&2; exit 2 ;;
+    esac
+  done
+  [[ -n "$path" && -n "$out" ]] || { echo "usage: control-explosion snapshot <path> --out <prefix>" >&2; exit 2; }
+  load_run "$run_id" || exit 1
+  local sd; sd="$(state_dir_for "$run_id")"
+  case "$out" in
+    /*) : ;;
+    # Skill docs write --out artifacts/<name>; the run's artifact dir already
+    # supplies that level, so accept it with or without the prefix.
+    artifacts/*) out="$sd/${out}" ;;
+    *) out="$sd/artifacts/$out" ;;
+  esac
+  mkdir -p "$(dirname "$out")"
+  local code; code="$(curl -s --max-time 15 -D "$out.headers.txt" -o "$out.body.html" -w '%{http_code}' "$RUN_URL$path")" \
+    || { echo "snapshot: FAIL $path unreachable" >&2; exit 1; }
+  local sha; sha="$(shasum -a 256 "$out.body.html" | awk '{print $1}')"
+  echo "snapshot: GET $path -> HTTP $code"
+  echo "snapshot: headers=$out.headers.txt body=$out.body.html sha256=$sha"
+}
+
+cmd_stop() {
+  local run_id="$RUN_ID"
+  while [[ $# -gt 0 ]]; do case "$1" in --run-id) run_id="$2"; shift 2 ;; *) echo "stop: unknown arg $1" >&2; exit 2 ;; esac; done
+  local sd; sd="$(state_dir_for "$run_id")"
+  if [[ -f "$sd/pid" ]]; then
+    local pid; pid="$(cat "$sd/pid")"
+    if kill -0 "$pid" 2>/dev/null; then kill "$pid"; echo "stop: killed pid $pid"; else echo "stop: pid $pid already gone"; fi
+    rm -f "$sd/pid" "$sd/port" "$sd/url"
+  else
+    echo "stop: no server state for run $run_id (nothing to do)"
+  fi
+  # Artifacts deliberately retained: proof survives teardown.
+  if [[ -d "$sd/artifacts" ]]; then echo "stop: artifacts retained in $sd/artifacts"; fi
+}
+
+[[ $# -ge 1 ]] || usage
+cmd="$1"; shift
+case "$cmd" in
+  launch) cmd_launch "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  check) cmd_check "$@" ;;
+  snapshot) cmd_snapshot "$@" ;;
+  stop) cmd_stop "$@" ;;
+  *) usage ;;
+esac
