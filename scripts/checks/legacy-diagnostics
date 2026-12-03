@@ -20,7 +20,7 @@ COMMANDS = {
         "--reporter", "compact", "--no-config-hints",
     ],
     "ruff": [
-        "uvx", "--from", "ruff==0.14.14", "ruff", "check",
+        "uvx", "--quiet", "--from", "ruff==0.14.14", "ruff", "check",
         "--output-format", "json", "--select", "E4,E7,E9,F,I,B",
         "scripts/generate-cv-pdf.py", "scripts/time-management",
     ],
