@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+has_workflows=0
+if [ -d .github/workflows ]; then
+  for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+    if [ -f "$f" ]; then
+      has_workflows=1
+      break
+    fi
+  done
+fi
+
+if [ "$has_workflows" -eq 0 ]; then
+  exit 0
+fi
+
+if command -v actionlint >/dev/null 2>&1; then
+  exec actionlint
+fi
+if command -v uvx >/dev/null 2>&1; then
+  exec uvx --from actionlint-py==1.7.12.25 actionlint
+fi
+
+echo "actionlint is not installed. Install it: brew install actionlint (macOS) or install uv for uvx." >&2
+exit 1

@@ -1,0 +1,1576 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import dataclasses
+import datetime
+import html
+import http.server
+import json
+import mimetypes
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, cast
+
+TIERS = ("commit", "push", "ci")
+LAYERS = {
+    "boundary": "Architecture and boundaries",
+    "types": "Types",
+    "lint": "Lint",
+    "format": "Format",
+    "test": "Tests",
+    "verify": "Runtime verification",
+    "formal": "Formal verification",
+    "security": "Secrets and supply chain",
+}
+SEVERITIES = ("critical", "major", "warning", "info")
+SEVERITY_RANK = {"critical": 0, "major": 1, "warning": 2, "info": 3}
+DEFAULT_SEVERITY = {
+    "security": "critical",
+    "boundary": "major",
+    "types": "major",
+    "test": "major",
+    "verify": "major",
+    "formal": "major",
+    "lint": "major",
+    "format": "major",
+}
+PLATFORMS = ("any", "macos", "linux")
+CHECK_FIELDS = (
+    "id", "tier", "run", "rules", "fix", "timeout", "platform", "enabled", "fail_on", "disabled_rules", "artifacts",
+)
+RULE_FIELDS = ("rule", "layer", "canary", "severity", "enabled")
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+OUTPUT_TAIL = 200
+CONSOLE_TAIL = 40
+LIVE: set[subprocess.Popen[bytes]] = set()
+SECURITY_ESLINT_RULES = {"no-eval", "no-implied-eval", "no-new-func", "no-script-url"}
+
+
+class RegistryError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Canary:
+    path: str
+    content: str
+    expect: str
+
+
+@dataclass(frozen=True)
+class Rule:
+    text: str
+    layer: str
+    canary: Canary | None
+    severity: str
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class Check:
+    id: str
+    tier: str
+    run: str
+    rules: tuple[Rule, ...]
+    fix: str | None
+    timeout: int
+    platform: str
+    enabled: bool = True
+    fail_on: str = "major"
+    disabled_rules: tuple[str, ...] = ()
+    artifacts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    severity: str
+    category: str
+    message: str
+    path: str = ""
+    line: int = 0
+    disabled: bool = False
+
+
+@dataclass(frozen=True)
+class Result:
+    check: Check
+    status: str
+    seconds: float
+    output: str
+    findings: tuple[Finding, ...] = ()
+    artifacts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CanaryRecord:
+    status: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Row:
+    check: str
+    layer: str
+    tier: str
+    rule: str
+    severity: str
+    enabled: bool
+    status: str
+    seconds: float
+    output: str
+    fix: str | None
+    has_canary: bool
+    canary: CanaryRecord | None
+
+
+@dataclass(frozen=True)
+class Report:
+    repo: str
+    branch: str
+    sha: str
+    stage: str
+    platform: str
+    finished: str
+    seconds: float
+    running: bool
+    checks: int
+    failed: int
+    rows: list[Row]
+    results: list[dict[str, object]]
+
+
+def as_object(value: object) -> dict[str, object] | None:
+    return cast("dict[str, object]", value) if isinstance(value, dict) else None
+
+
+def as_list(value: object) -> list[object] | None:
+    return cast("list[object]", value) if isinstance(value, list) else None
+
+
+def as_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def canary_key(check: Check, rule: Rule) -> str:
+    return f"{check.id}: {rule.text}"
+
+
+def git(root: Path, *args: str) -> str | None:
+    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def repo_root() -> Path:
+    top = git(Path.cwd(), "rev-parse", "--show-toplevel")
+    if top is None:
+        raise SystemExit("scripts/check must run inside a git repository")
+    return Path(top)
+
+
+def text_field(raw: dict[str, object], key: str, where: str) -> str:
+    value = raw.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise RegistryError(f"{where}: '{key}' must be a non-empty string")
+    return value
+
+
+def bool_field(raw: dict[str, object], key: str, where: str, default: bool = True) -> bool:
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        raise RegistryError(f"{where}: '{key}' must be a boolean")
+    return value
+
+
+def one_of(raw: dict[str, object], key: str, allowed: tuple[str, ...], where: str, default: str | None = None) -> str:
+    value = raw.get(key, default)
+    if value not in allowed:
+        raise RegistryError(f"{where}: '{key}' is {value!r}; use one of {', '.join(allowed)}")
+    return str(value)
+
+
+def reject_unknown(raw: dict[str, object], allowed: tuple[str, ...], where: str) -> None:
+    unknown = set(raw) - set(allowed)
+    if unknown:
+        raise RegistryError(f"{where}: unknown fields {sorted(unknown)}; allowed: {', '.join(allowed)}")
+
+
+def parse_canary(value: object, where: str) -> Canary | None:
+    if value is None:
+        return None
+    raw = as_object(value)
+    if raw is None:
+        raise RegistryError(f"{where}: 'canary' must be an object with path, content and optional expect")
+    reject_unknown(raw, ("path", "content", "expect"), where + " canary")
+    path = text_field(raw, "path", where + " canary")
+    if Path(path).is_absolute() or ".." in Path(path).parts:
+        raise RegistryError(f"{where}: canary path must stay inside the repository")
+    content = raw.get("content")
+    expect = raw.get("expect", "")
+    if not isinstance(content, str) or not isinstance(expect, str):
+        raise RegistryError(f"{where}: canary content and expect must be strings")
+    return Canary(path, content, expect)
+
+
+def parse_rule(value: object, where: str) -> Rule:
+    raw = as_object(value)
+    if raw is None:
+        raise RegistryError(f"{where}: each rule must be an object with rule, layer and optional canary")
+    reject_unknown(raw, RULE_FIELDS, where)
+    layer = one_of(raw, "layer", tuple(LAYERS), where)
+    severity = one_of(raw, "severity", SEVERITIES, where, DEFAULT_SEVERITY[layer])
+    return Rule(
+        text_field(raw, "rule", where),
+        layer,
+        parse_canary(raw.get("canary"), where),
+        severity,
+        bool_field(raw, "enabled", where, True),
+    )
+
+
+def string_list(raw: dict[str, object], key: str, where: str) -> tuple[str, ...]:
+    value = raw.get(key, [])
+    items = as_list(value)
+    if items is None or not all(isinstance(item, str) and item.strip() for item in items):
+        raise RegistryError(f"{where}: '{key}' must be a list of non-empty strings")
+    return tuple(cast("list[str]", items))
+
+
+def parse_check(value: object, index: int) -> Check:
+    raw = as_object(value)
+    if raw is None:
+        raise RegistryError(f"checks[{index}] must be an object")
+    where = f"check '{raw.get('id', index)}'"
+    reject_unknown(raw, CHECK_FIELDS, where)
+    fix = raw.get("fix")
+    if fix is not None and (not isinstance(fix, str) or not fix.strip()):
+        raise RegistryError(f"{where}: 'fix' must be a non-empty string when present")
+    timeout = raw.get("timeout", 600)
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+        raise RegistryError(f"{where}: 'timeout' must be a positive number of seconds")
+    rules = raw.get("rules")
+    if not isinstance(rules, list) or not rules:
+        raise RegistryError(f"{where}: 'rules' must list at least one rule it enforces")
+    parsed_rules = tuple(parse_rule(rule, where) for rule in cast("list[object]", rules))
+    artifacts = string_list(raw, "artifacts", where)
+    for pattern in artifacts:
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise RegistryError(f"{where}: artifact glob '{pattern}' must stay inside the repository")
+    check_id = text_field(raw, "id", where)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
+        raise RegistryError(f"{where}: 'id' must match [A-Za-z0-9._-]+")
+    return Check(
+        id=check_id,
+        tier=one_of(raw, "tier", TIERS, where),
+        run=text_field(raw, "run", where),
+        rules=parsed_rules,
+        fix=fix,
+        timeout=timeout,
+        platform=one_of(raw, "platform", PLATFORMS, where, "any"),
+        enabled=bool_field(raw, "enabled", where, True),
+        fail_on=one_of(raw, "fail_on", SEVERITIES, where, "major"),
+        disabled_rules=string_list(raw, "disabled_rules", where),
+        artifacts=artifacts,
+    )
+
+
+def load_registry(root: Path) -> list[Check]:
+    path = root / "checks.json"
+    if not path.is_file():
+        raise RegistryError("checks.json is missing; run agent-ready init or create it")
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise RegistryError(f"checks.json is not valid JSON: {exc}") from exc
+    top = as_object(data)
+    entries = top.get("checks") if top is not None and set(top) == {"checks"} else None
+    if not isinstance(entries, list):
+        raise RegistryError('checks.json must be {"checks": [...]}')
+    checks = [parse_check(raw, i) for i, raw in enumerate(cast("list[object]", entries))]
+    seen: set[str] = set()
+    for check in checks:
+        if check.id in seen:
+            raise RegistryError(f"duplicate check id '{check.id}'")
+        seen.add(check.id)
+    return checks
+
+
+def toggle_entry(root: Path, target: str, enable: bool) -> str:
+    path = root / "checks.json"
+    data = as_object(json.loads(path.read_text()))
+    entries = as_list(data.get("checks") if data else None)
+    if entries is None:
+        raise RegistryError('checks.json must be {"checks": [...]}')
+    check_id, sep, rule_id = target.partition(":")
+    for item in entries:
+        entry = as_object(item)
+        if not entry or entry.get("id") != check_id:
+            continue
+        if not sep:
+            entry["enabled"] = enable
+        else:
+            disabled = [str(r) for r in (as_list(entry.get("disabled_rules")) or [])]
+            if enable:
+                disabled = [r for r in disabled if r != rule_id]
+            elif rule_id not in disabled:
+                disabled.append(rule_id)
+            if disabled:
+                entry["disabled_rules"] = disabled
+            else:
+                entry.pop("disabled_rules", None)
+        atomic_write(path, json.dumps(data, indent=2) + "\n")
+        return f"{'enabled' if enable else 'disabled'} {target}"
+    raise RegistryError(f"unknown check id '{check_id}'")
+
+
+def current_platform() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def is_commit(root: Path, ref: str) -> bool:
+    return git(root, "cat-file", "-e", ref + "^{commit}") is not None
+
+
+def resolve_base(root: Path) -> str:
+    preset = os.environ.get("CHECK_BASE", "").strip()
+    if preset and is_commit(root, preset):
+        return git(root, "rev-parse", preset) or preset
+    refs = ["origin/" + os.environ["GITHUB_BASE_REF"]] if os.environ.get("GITHUB_BASE_REF") else []
+    refs += ["origin/HEAD", "origin/main", "origin/master", "main", "master"]
+    for ref in refs:
+        base = git(root, "merge-base", "HEAD", ref)
+        if base:
+            return base
+    return git(root, "rev-parse", "--verify", "HEAD") or EMPTY_TREE
+
+
+def ensure_hooks(root: Path) -> None:
+    if os.environ.get("CI") or not (root / ".githooks").is_dir():
+        return
+    current = git(root, "config", "--get", "core.hooksPath")
+    if current != ".githooks":
+        git(root, "config", "core.hooksPath", ".githooks")
+        print(f"git hooks now run from .githooks (core.hooksPath was {current or 'unset'})")
+
+
+def kill(proc: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def rel_path(raw_path: str, root: Path) -> str:
+    if not raw_path:
+        return ""
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        with contextlib.suppress(ValueError):
+            return str(candidate.relative_to(root))
+    return raw_path
+
+
+def ruff_severity(code: str) -> tuple[str, str]:
+    if len(code) > 1 and code[0] == "S" and code[1].isdigit():
+        return "critical", "vulnerability"
+    if code == "syntax-error" or code.startswith(("F", "B", "BLE", "PGH", "E9", "TID", "PLE")):
+        return "major", "bug"
+    return "warning", "smell"
+
+
+def _parse_ruff(items: list[dict[str, object]], root: Path) -> list[Finding] | None:
+    if not items or not all("code" in item and "location" in item for item in items):
+        return None
+    findings: list[Finding] = []
+    for item in items:
+        raw_code = item.get("code")
+        code = "syntax-error" if raw_code is None else str(raw_code or "ruff")
+        loc = as_object(item.get("location")) or {}
+        line = as_int(loc.get("row"))
+        sev, cat = ruff_severity(code)
+        path = rel_path(str(item.get("filename", "")), root)
+        findings.append(Finding(code, sev, cat, str(item.get("message", "")), path, line))
+    return findings
+
+
+def _parse_eslint(items: list[dict[str, object]], root: Path) -> list[Finding] | None:
+    if not items or not all("filePath" in item and "messages" in item for item in items):
+        return None
+    findings: list[Finding] = []
+    for item in items:
+        path = rel_path(str(item.get("filePath", "")), root)
+        for msg_raw in as_list(item.get("messages")) or []:
+            msg = as_object(msg_raw) or {}
+            rule_id = str(msg.get("ruleId") or "eslint")
+            level = msg.get("severity")
+            line = as_int(msg.get("line"))
+            is_sec = "security/" in rule_id or rule_id in SECURITY_ESLINT_RULES
+            if level == 2:
+                sev, cat = ("critical", "vulnerability") if is_sec else ("major", "bug")
+            else:
+                sev, cat = "warning", "smell"
+            findings.append(Finding(rule_id, sev, cat, str(msg.get("message", "")), path, line))
+    return findings
+
+
+def _parse_swiftlint(items: list[dict[str, object]], root: Path) -> list[Finding] | None:
+    if not items or not all("rule_id" in item and "severity" in item for item in items):
+        return None
+    findings: list[Finding] = []
+    for item in items:
+        rule_id = str(item.get("rule_id") or "swiftlint")
+        raw_sev = str(item.get("severity", "")).lower()
+        sev = ("critical" if "force" in rule_id else "major") if raw_sev == "error" else "warning"
+        cat = "bug" if sev in ("critical", "major") else "smell"
+        line = as_int(item.get("line"))
+        path = rel_path(str(item.get("file", "")), root)
+        findings.append(Finding(rule_id, sev, cat, str(item.get("reason", "")), path, line))
+    return findings
+
+
+def _parse_gitleaks(items: list[dict[str, object]], root: Path) -> list[Finding] | None:
+    if not items or not all("RuleID" in item for item in items):
+        return None
+    findings: list[Finding] = []
+    for item in items:
+        rule_id = str(item.get("RuleID") or "secret")
+        line = as_int(item.get("StartLine"))
+        desc = str(item.get("Description") or "Potential secret detected")
+        path = rel_path(str(item.get("File", "")), root)
+        findings.append(Finding(rule_id, "critical", "vulnerability", desc, path, line))
+    return findings
+
+
+def _parse_sarif(data: dict[str, object], root: Path) -> list[Finding] | None:
+    runs = as_list(data.get("runs"))
+    if runs is None:
+        return None
+    findings: list[Finding] = []
+    for run_raw in runs:
+        run = as_object(run_raw) or {}
+        for res_raw in as_list(run.get("results")) or []:
+            res = as_object(res_raw) or {}
+            rule_id = str(res.get("ruleId") or "sarif")
+            level = str(res.get("level") or "warning")
+            sev = "critical" if level == "error" and "sec" in rule_id.lower() else (
+                "major" if level == "error" else ("info" if level == "note" else "warning")
+            )
+            cat = "vulnerability" if sev == "critical" else ("bug" if sev == "major" else "smell")
+            msg = str((as_object(res.get("message")) or {}).get("text", ""))
+            loc_list = as_list(res.get("locations")) or []
+            phys = as_object((as_object(loc_list[0]) or {}).get("physicalLocation")) if loc_list else None
+            path = rel_path(str((as_object((phys or {}).get("artifactLocation")) or {}).get("uri", "")), root)
+            line_val = (as_object((phys or {}).get("region")) or {}).get("startLine")
+            findings.append(Finding(rule_id, sev, cat, msg, path, line_val if isinstance(line_val, int) else 0))
+    return findings
+
+
+def _parse_bandit_or_semgrep(data: dict[str, object], root: Path) -> list[Finding] | None:
+    results = as_list(data.get("results"))
+    if results is None:
+        return None
+    findings: list[Finding] = []
+    for item_raw in results:
+        item = as_object(item_raw) or {}
+        if "issue_severity" in item:
+            raw_sev = str(item.get("issue_severity", "MEDIUM")).upper()
+            sev = "critical" if raw_sev == "HIGH" else ("major" if raw_sev == "MEDIUM" else "warning")
+            line = as_int(item.get("line_number"))
+            rule_id = str(item.get("test_id") or "bandit")
+            msg = str(item.get("issue_text") or "")
+            path = rel_path(str(item.get("filename") or ""), root)
+            findings.append(Finding(rule_id, sev, "vulnerability", msg, path, line))
+        elif "check_id" in item:
+            extra = as_object(item.get("extra")) or {}
+            raw_sev = str(extra.get("severity") or "WARNING").upper()
+            sev = "critical" if raw_sev == "ERROR" else ("warning" if raw_sev == "WARNING" else "info")
+            start = as_object(item.get("start")) or {}
+            line = as_int(start.get("line"))
+            findings.append(Finding(
+                str(item.get("check_id")), sev, "vulnerability" if sev == "critical" else "smell",
+                str(extra.get("message") or ""), rel_path(str(item.get("path") or ""), root), line,
+            ))
+    return findings
+
+
+def parse_structured(raw_text: str, root: Path) -> tuple[bool, list[Finding]]:
+    stripped = raw_text.strip()
+    if not stripped or stripped[0] not in "[{":
+        return False, []
+    try:
+        parsed = cast("object", json.loads(stripped))
+    except json.JSONDecodeError:
+        return False, []
+    result: tuple[bool, list[Finding]] = (False, [])
+    raw_list = as_list(parsed)
+    if raw_list is not None:
+        if not raw_list:
+            result = (True, [])
+        else:
+            items = [obj for x in raw_list for obj in [as_object(x)] if obj is not None]
+            for parser in (_parse_ruff, _parse_eslint, _parse_swiftlint, _parse_gitleaks):
+                res = parser(items, root)
+                if res is not None:
+                    result = (True, res)
+                    break
+    elif (obj := as_object(parsed)) is not None:
+        for obj_parser in (_parse_sarif, _parse_bandit_or_semgrep):
+            res = obj_parser(obj, root)
+            if res is not None:
+                result = (True, res)
+                break
+    return result
+
+
+def format_findings(findings: list[Finding]) -> str:
+    lines: list[str] = []
+    for f in findings:
+        loc = f"{f.path}:{f.line}: " if f.path and f.line else (f"{f.path}: " if f.path else "")
+        tag = f"[{f.severity.upper()}{' · OFF' if f.disabled else ''}]"
+        lines.append(f"{loc}{tag} {f.rule_id}: {f.message}")
+    return "\n".join(lines[-OUTPUT_TAIL:])
+
+
+def _combine_output(stdout_text: str, stderr_text: str) -> str:
+    return "\n".join(part for part in (stdout_text, stderr_text) if part)
+
+
+def execute_raw(command: str, root: Path, env: dict[str, str], timeout: int) -> tuple[int, bool, str, str]:
+    proc = subprocess.Popen(
+        command, shell=True, cwd=root, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    )
+    LIVE.add(proc)
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        rc = proc.returncode or 0
+    except subprocess.TimeoutExpired:
+        kill(proc)
+        out, err = proc.communicate()
+        err += f"\n[timed out after {timeout}s]".encode()
+        rc = 1
+        timed_out = True
+    finally:
+        LIVE.discard(proc)
+    return rc, timed_out, out.decode("utf-8", "replace").rstrip(), err.decode("utf-8", "replace").rstrip()
+
+
+def execute(command: str, root: Path, env: dict[str, str], timeout: int) -> tuple[str, str]:
+    rc, timed_out, stdout_text, stderr_text = execute_raw(command, root, env, timeout)
+    raw = _combine_output(stdout_text, stderr_text)
+    status = "timeout" if timed_out else ("pass" if rc == 0 else "fail")
+    lines = raw.splitlines()
+    return status, "\n".join(lines[-OUTPUT_TAIL:])
+
+
+def collect_artifacts(check: Check, root: Path) -> tuple[str, ...]:
+    found: set[str] = set()
+    root_resolved = root.resolve()
+    candidates: list[Path] = []
+    conv_dir = root / ".checks" / "artifacts" / check.id
+    if conv_dir.is_dir():
+        candidates.extend(conv_dir.rglob("*"))
+    for pattern in check.artifacts:
+        candidates.extend(root.glob(pattern))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            rel = path.resolve().relative_to(root_resolved)
+            found.add(rel.as_posix())
+    return tuple(sorted(found))
+
+
+def _prepare_artifacts_dir(art_dir: Path) -> None:
+    if art_dir.exists():
+        shutil.rmtree(art_dir)
+    art_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _cleanup_empty_artifacts_dir(art_dir: Path) -> None:
+    if art_dir.exists() and not any(art_dir.rglob("*")):
+        shutil.rmtree(art_dir)
+        art_parent = art_dir.parent
+        if art_parent.exists() and not any(art_parent.iterdir()):
+            with contextlib.suppress(OSError):
+                art_parent.rmdir()
+
+
+def _fallback_finding(check: Check, raw: str) -> Finding:
+    active_rules = [r for r in check.rules if r.enabled] or list(check.rules)
+    first = active_rules[0]
+    cat = "vulnerability" if first.layer == "security" else "bug"
+    msg = raw.splitlines()[-1] if raw.splitlines() else "Check failed"
+    return Finding(check.id, first.severity, cat, msg)
+
+
+def _evaluate_check_with_raw(
+    check: Check,
+    root: Path,
+    env: dict[str, str],
+    artifacts_dir: Path | None = None,
+) -> tuple[Result, str]:
+    start = time.monotonic()
+    art_dir = artifacts_dir if artifacts_dir is not None else checks_dir(root) / "artifacts" / check.id
+    _prepare_artifacts_dir(art_dir)
+    check_env = {**env, "CHECK_ARTIFACTS_DIR": str(art_dir)}
+    rc, timed_out, stdout_text, stderr_text = execute_raw(check.run, root, check_env, check.timeout)
+    elapsed = time.monotonic() - start
+    raw = _combine_output(stdout_text, stderr_text)
+    structured, raw_findings = parse_structured(stdout_text, root)
+    if not structured and stderr_text:
+        structured, raw_findings = parse_structured(raw, root)
+    disabled_set = set(check.disabled_rules)
+    findings = [dataclasses.replace(f, disabled=f.rule_id in disabled_set) for f in raw_findings]
+    blocking = [f for f in findings if not f.disabled and SEVERITY_RANK[f.severity] <= SEVERITY_RANK[check.fail_on]]
+    trusted_structured = structured and (bool(findings) or rc == 0)
+    if timed_out:
+        status = "timeout"
+    elif trusted_structured:
+        status = "fail" if blocking else "pass"
+    else:
+        status = "fail" if rc != 0 else "pass"
+        if status == "fail":
+            findings = [_fallback_finding(check, raw)]
+    tail_output = "\n".join(raw.splitlines()[-OUTPUT_TAIL:])
+    output = format_findings(findings) if trusted_structured and findings else tail_output
+    if artifacts_dir is None:
+        _cleanup_empty_artifacts_dir(art_dir)
+        artifacts = collect_artifacts(check, root)
+    else:
+        artifacts = ()
+    return Result(check, status, elapsed, output, tuple(findings), artifacts), raw
+
+
+def evaluate_check(
+    check: Check,
+    root: Path,
+    env: dict[str, str],
+    artifacts_dir: Path | None = None,
+) -> Result:
+    return _evaluate_check_with_raw(check, root, env, artifacts_dir=artifacts_dir)[0]
+
+
+def is_red(status: str) -> bool:
+    return status in ("fail", "timeout")
+
+
+def mark(status: str) -> str:
+    return {"pass": "✓", "skip": "-", "disabled": "○", "running": "◌"}.get(status, "✗")
+
+
+def check_enabled(check: Check) -> bool:
+    return check.enabled and any(r.enabled for r in check.rules)
+
+
+def run_all(
+    groups: tuple[list[Check], list[Check], list[Check]],
+    root: Path,
+    env: dict[str, str],
+    on_progress: Callable[[list[Result], bool], None] | None = None,
+) -> list[Result]:
+    checks, skipped, disabled = groups
+    order = {check.id: i for i, check in enumerate(checks + skipped + disabled)}
+    state: dict[str, Result] = {c.id: Result(c, "running", 0.0, "") for c in checks}
+    for c in skipped:
+        state[c.id] = Result(c, "skip", 0.0, f"needs {c.platform}; runs in the {c.platform} job")
+    for c in disabled:
+        state[c.id] = Result(c, "disabled", 0.0, "disabled in checks.json")
+
+    def ordered() -> list[Result]:
+        return sorted(state.values(), key=lambda r: order[r.check.id])
+
+    if on_progress:
+        on_progress(ordered(), True)
+    workers = max(1, min(8, os.cpu_count() or 2, len(checks) or 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(evaluate_check, check, root, env) for check in checks]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                result = future.result()
+                state[result.check.id] = result
+                print(f"  {mark(result.status)} {result.check.id:<24} {result.seconds:6.1f}s", flush=True)
+                if on_progress:
+                    on_progress(ordered(), True)
+        except KeyboardInterrupt:
+            for proc in list(LIVE):
+                kill(proc)
+            raise
+    final = ordered()
+    if on_progress:
+        on_progress(final, False)
+    return final
+
+
+def load_canaries(root: Path) -> dict[str, CanaryRecord]:
+    try:
+        data = as_object(json.loads((root / ".checks" / "canary.json").read_text()))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    records: dict[str, CanaryRecord] = {}
+    for key, value in (data or {}).items():
+        entry = as_object(value) or {}
+        status, detail = entry.get("status"), entry.get("detail")
+        if isinstance(status, str) and isinstance(detail, str):
+            records[key] = CanaryRecord(status, detail)
+    return records
+
+
+def serialize_result(result: Result, canaries: dict[str, CanaryRecord]) -> dict[str, object]:
+    rules_payload: list[dict[str, object]] = []
+    for rule in result.check.rules:
+        rec = canaries.get(canary_key(result.check, rule))
+        rules_payload.append({
+            "rule": rule.text,
+            "layer": rule.layer,
+            "severity": rule.severity,
+            "enabled": rule.enabled,
+            "has_canary": rule.canary is not None,
+            "canary": dataclasses.asdict(rec) if rec else None,
+        })
+    return {
+        "id": result.check.id,
+        "tier": result.check.tier,
+        "enabled": check_enabled(result.check),
+        "fail_on": result.check.fail_on,
+        "disabled_rules": list(result.check.disabled_rules),
+        "status": result.status,
+        "seconds": round(result.seconds, 2),
+        "output": result.output,
+        "fix": result.check.fix,
+        "rules": rules_payload,
+        "findings": [dataclasses.asdict(f) for f in result.findings],
+        "artifacts": list(result.artifacts),
+    }
+
+
+def build_report(root: Path, stage: str, results: list[Result], seconds: float, running: bool = False) -> Report:
+    canaries = load_canaries(root)
+    rows = [
+        Row(r.check.id, rule.layer, r.check.tier, rule.text, rule.severity, rule.enabled and r.check.enabled,
+            r.status, round(r.seconds, 2), r.output, r.check.fix, rule.canary is not None,
+            canaries.get(canary_key(r.check, rule)))
+        for r in results
+        for rule in r.check.rules
+    ]
+    return Report(
+        repo=root.name,
+        branch=git(root, "branch", "--show-current") or "detached",
+        sha=git(root, "rev-parse", "--short", "HEAD") or "no commits",
+        stage=stage,
+        platform=current_platform(),
+        finished=datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+        seconds=round(seconds, 1),
+        running=running,
+        checks=sum(r.status not in ("skip", "disabled") for r in results),
+        failed=sum(is_red(r.status) for r in results),
+        rows=rows,
+        results=[serialize_result(r, canaries) for r in results],
+    )
+
+
+CSS = """
+:root{--bg:#f7f7f5;--card:#ffffff;--fg:#18181b;--muted:#6b7280;--line:#e5e7eb;--rail:#d1d5db;--code:#f3f4f6;
+--pass:#15803d;--pass-bg:#dcfce7;--fail:#dc2626;--fail-bg:#fee2e2;--warn:#b45309;--warn-bg:#fef3c7;
+--run:#2563eb;--run-bg:#dbeafe;--off:#9ca3af;--off-bg:#f3f4f6;--major:#c2410c;--major-bg:#ffedd5}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){
+--bg:#0f1115;--card:#161920;--fg:#f3f4f6;--muted:#9ca3af;--line:#262a34;--rail:#323846;--code:#111318;
+--pass:#4ade80;--pass-bg:#143322;--fail:#f87171;--fail-bg:#3b1818;--warn:#fbbf24;--warn-bg:#38280e;
+--run:#60a5fa;--run-bg:#172a4a;--off:#6b7280;--off-bg:#1f242d;--major:#fb923c;--major-bg:#3b2112}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{max-width:920px;margin:0 auto;padding:28px 16px 76px}
+code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.title-row h1{margin:0;font-size:22px;font-weight:700;letter-spacing:-.02em}
+.pill{border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:5px}
+.pill.pass{background:var(--pass-bg);color:var(--pass)}.pill.fail{background:var(--fail-bg);color:var(--fail)}
+.pill.run{background:var(--run-bg);color:var(--run)}.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.major{background:var(--major-bg);color:var(--major)}.pill.off{background:var(--off-bg);color:var(--off)}
+.meta{color:var(--muted);font-size:12px;margin-top:4px;overflow-wrap:anywhere}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:18px 0 20px;
+padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+.stats{display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--muted)}
+.stats b{color:var(--fg)}
+.filters{display:flex;gap:6px;flex-wrap:wrap}
+.fbtn{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:6px;padding:3px 9px;
+font-size:12px;cursor:pointer}
+.fbtn.active{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.tree{position:relative;padding-left:34px}
+.node{position:relative;margin:10px 0}
+.node:not(:last-child)::before{content:"";position:absolute;left:-22px;top:38px;bottom:-22px;width:2px;background:var(--rail)}
+.node.hidden{display:none}
+.mark{position:absolute;left:-34px;top:12px;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;
+background:var(--card);border:2px solid var(--rail);z-index:1}
+.mark.pass{background:var(--pass);border-color:var(--pass);color:#fff}
+.mark.fail,.mark.timeout{background:var(--fail);border-color:var(--fail);color:#fff}
+.mark.running{background:var(--run-bg);border-color:var(--run);color:var(--run)}
+.mark.skip,.mark.disabled{background:var(--off-bg);border-color:var(--off);color:var(--off)}
+.spin{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+details.card{background:var(--card);border:1px solid var(--line);border-radius:10px;transition:border-color .15s}
+details.card.fail,details.card.timeout{border-color:color-mix(in srgb,var(--fail) 50%,var(--line))}
+details.card.disabled{opacity:.68}
+summary.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;
+cursor:pointer;list-style:none}
+summary.row::-webkit-details-marker{display:none}
+.left{min-width:0;flex:1}
+.cname{font-weight:650;font-size:14px}.csub{color:var(--muted);font-size:12px;margin-top:2px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}
+.right{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.chip{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 7px;color:var(--muted);white-space:nowrap}
+.chip.crit{background:var(--fail-bg);border-color:transparent;color:var(--fail);font-weight:600}
+.chip.maj{background:var(--major-bg);border-color:transparent;color:var(--major);font-weight:600}
+.chip.warn{background:var(--warn-bg);border-color:transparent;color:var(--warn);font-weight:600}
+.chip.proven{border-color:var(--pass);color:var(--pass)}.chip.broken{border-color:var(--fail);color:var(--fail)}
+.body{padding:0 14px 14px;border-top:1px solid var(--line)}
+.subhead{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px}
+.rlist,.flist{display:flex;flex-direction:column;gap:6px}
+.ritem,.fitem{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:7px 10px;
+border-radius:8px;background:var(--code);font-size:12px}
+.fitem.disabled .fmain{opacity:.55;text-decoration:line-through}
+.fmain{min-width:0;flex:1}.floc{color:var(--muted);font-size:11px;margin-bottom:2px}
+.toggle{position:relative;display:inline-flex;align-items:center;cursor:pointer}
+.toggle input{appearance:none;width:30px;height:17px;border-radius:999px;background:var(--rail);
+position:relative;cursor:pointer;margin:0}
+.toggle input::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;
+border-radius:50%;background:#fff;transition:.15s}
+.toggle input:checked{background:var(--pass)}.toggle input:checked::after{transform:translateX(13px)}
+.tbtn{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:2px 8px;
+font-size:11px;cursor:pointer;white-space:nowrap}
+pre{background:var(--code);border-radius:8px;padding:10px 12px;margin:8px 0 0;overflow:auto;max-height:320px;font-size:12px;
+line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.fix{margin:10px 0 0;font-size:12px;padding:7px 10px;border-radius:8px;background:var(--pass-bg);color:var(--pass)}
+.alist{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}
+.aitem{display:flex;flex-direction:column;gap:4px;background:var(--code);border:1px solid var(--line);border-radius:8px;
+padding:8px;max-width:100%}
+.aitem-wide{width:100%}
+.aitem img,.aitem video{max-width:340px;max-height:220px;border-radius:6px;display:block;border:1px solid var(--line)}
+.aitem a{font-size:11px;color:var(--run);text-decoration:none;overflow-wrap:anywhere}
+.aitem a:hover{text-decoration:underline}
+.mermaid{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;padding:8px;overflow:auto;font-size:12px}
+.mmd-src summary,.aitem details summary{cursor:pointer;font-size:11px;color:var(--muted)}
+.aframe{width:100%;height:340px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.uibtn{display:none}
+body.is-ui .uibtn{display:inline-flex}
+.chip.art{background:var(--run-bg);border-color:transparent;color:var(--run);font-weight:600}
+.cmdbar{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);max-width:880px;width:calc(100% - 24px);
+background:var(--fg);color:var(--bg);border-radius:10px;padding:10px 14px;display:none;align-items:center;
+justify-content:space-between;gap:10px;z-index:20;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.cmdbar.show{display:flex}.cmdbar code{font-size:12px;overflow-wrap:anywhere}
+.cmdbar button{border:0;border-radius:6px;background:var(--bg);color:var(--fg);padding:5px 10px;font-size:12px;
+font-weight:600;cursor:pointer}
+footer{margin-top:32px;color:var(--muted);font-size:12px}
+"""
+
+ICONS = {
+    "pass": (
+        "<svg width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<path d='M3.5 8.5L6.5 11.5L12.5 4.5' stroke='currentColor' stroke-width='2.2' "
+        "stroke-linecap='round' stroke-linejoin='round'/></svg>"
+    ),
+    "fail": (
+        "<svg width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<path d='M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5' stroke='currentColor' "
+        "stroke-width='2.2' stroke-linecap='round'/></svg>"
+    ),
+    "timeout": (
+        "<svg width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<path d='M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5' stroke='currentColor' "
+        "stroke-width='2.2' stroke-linecap='round'/></svg>"
+    ),
+    "running": (
+        "<svg class='spin' width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<path d='M8 2a6 6 0 1 1-4.24 1.76' stroke='currentColor' "
+        "stroke-width='2' stroke-linecap='round'/></svg>"
+    ),
+    "skip": (
+        "<svg width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<path d='M4 8h8' stroke='currentColor' stroke-width='2' stroke-linecap='round'/></svg>"
+    ),
+    "disabled": (
+        "<svg width='14' height='14' viewBox='0 0 16 16' fill='none'>"
+        "<circle cx='8' cy='8' r='4.5' stroke='currentColor' stroke-width='1.8' stroke-dasharray='2 2'/></svg>"
+    ),
+}
+
+SCRIPT = """
+(function(){
+  const key = "agent-ready-open:" + location.pathname;
+  const saved = new Set(JSON.parse(sessionStorage.getItem(key) || "[]"));
+  document.querySelectorAll("details.card[data-id]").forEach(el => {
+    if (saved.has(el.dataset.id)) el.open = true;
+    el.addEventListener("toggle", () => {
+      if (el.open) saved.add(el.dataset.id); else saved.delete(el.dataset.id);
+      sessionStorage.setItem(key, JSON.stringify([...saved]));
+    });
+  });
+  const scrollKey = "agent-ready-scroll:" + location.pathname;
+  const y = Number(sessionStorage.getItem(scrollKey) || "0");
+  if (y) window.scrollTo(0, y);
+  window.addEventListener("scroll", () => sessionStorage.setItem(scrollKey, String(window.scrollY)), {passive:true});
+
+  const pending = new Map();
+  function updateCmd(){
+    const bar = document.getElementById("cmdbar");
+    const out = document.getElementById("cmdtext");
+    if (!bar || !out) return;
+    if (!pending.size){ bar.classList.remove("show"); return; }
+    const parts = ["scripts/check"];
+    for (const [k, on] of pending) parts.push((on ? "--enable " : "--disable ") + k);
+    out.textContent = parts.join(" ");
+    bar.classList.add("show");
+  }
+  window.toggleTarget = async function(target, enabled){
+    if (window.__AGENT_READY_UI__){
+      await fetch("/api/toggle", {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({target, enabled})});
+      location.reload();
+      return;
+    }
+    pending.set(target, enabled);
+    updateCmd();
+  };
+  if (window.__AGENT_READY_UI__) document.body.classList.add("is-ui");
+  document.querySelectorAll(".toggle").forEach(el => {
+    el.addEventListener("click", e => e.stopPropagation());
+  });
+  document.addEventListener("click", e => {
+    const btn = e.target.closest("button[data-toggle-target]");
+    if (btn) toggleTarget(btn.dataset.toggleTarget, btn.dataset.toggleEnabled === "true");
+  });
+  document.addEventListener("change", e => {
+    const box = e.target.closest("input[data-toggle-target]");
+    if (box) toggleTarget(box.dataset.toggleTarget, box.checked);
+  });
+  document.getElementById("rerunBtn")?.addEventListener("click", async () => {
+    await fetch("/api/rerun", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"});
+    location.reload();
+  });
+  window.copyCmd = function(){
+    const text = document.getElementById("cmdtext")?.textContent || "";
+    navigator.clipboard?.writeText(text);
+  };
+  document.querySelectorAll(".fbtn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".fbtn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      const mode = btn.dataset.filter;
+      document.querySelectorAll(".node").forEach(n => {
+        const show = mode === "all" || (n.dataset[mode] === "1");
+        n.classList.toggle("hidden", !show);
+      });
+    });
+  });
+  if (document.body.dataset.running === "1"){
+    setTimeout(() => location.reload(), 650);
+  }
+})();
+"""
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _severity_badges(findings: list[Finding]) -> str:
+    active = [f for f in findings if not f.disabled]
+    crit = sum(f.severity == "critical" for f in active)
+    maj = sum(f.severity == "major" for f in active)
+    warn = sum(f.severity in ("warning", "info") for f in active)
+    dis = sum(f.disabled for f in findings)
+    parts: list[str] = []
+    if crit:
+        parts.append(f'<span class="chip crit">{crit} critical</span>')
+    if maj:
+        parts.append(f'<span class="chip maj">{_plural(maj, "error")}</span>')
+    if warn:
+        parts.append(f'<span class="chip warn">{_plural(warn, "warning")}</span>')
+    if dis:
+        parts.append(f'<span class="chip">{dis} off</span>')
+    return "".join(parts)
+
+
+def _canary_badge(rule: Rule, rec: CanaryRecord | None) -> str:
+    if rec is not None:
+        cls = "proven" if rec.status == "proven" else "broken"
+        return f'<span class="chip {cls}" title="{html.escape(rec.detail)}">canary {cls}</span>'
+    return '<span class="chip">canary pending</span>' if rule.canary else '<span class="chip">no canary</span>'
+
+
+def _finding_row(check_id: str, f: Finding) -> str:
+    cls = " disabled" if f.disabled else ""
+    sev_cls = "crit" if f.severity == "critical" else ("maj" if f.severity == "major" else "warn")
+    loc = f"{f.path}:{f.line}" if f.path and f.line else f.path
+    loc_html = f'<div class="floc mono">{html.escape(loc)}</div>' if loc else ""
+    target = html.escape(f"{check_id}:{f.rule_id}")
+    next_on = "true" if f.disabled else "false"
+    label = "Turn on" if f.disabled else "Turn off"
+    return (
+        f'<div class="fitem{cls}"><div class="fmain">{loc_html}'
+        f'<span class="chip {sev_cls}">{f.severity} · {f.category}</span> '
+        f'<span class="mono">{html.escape(f.rule_id)}</span> — {html.escape(f.message)}</div>'
+        f'<button class="tbtn" type="button" data-toggle-target="{target}" '
+        f'data-toggle-enabled="{next_on}">{label}</button></div>'
+    )
+
+
+def _artifact_href(rel_path_str: str) -> str:
+    if rel_path_str.startswith(".checks/"):
+        return rel_path_str[len(".checks/"):]
+    return "../" + rel_path_str
+
+
+def _render_artifacts(artifacts: tuple[str, ...], root: Path | None) -> str:
+    if not artifacts:
+        return ""
+    items: list[str] = []
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+    vid_exts = {".mp4", ".webm", ".mov"}
+    for rel in artifacts:
+        href = html.escape(_artifact_href(rel))
+        label = html.escape(rel)
+        ext = Path(rel).suffix.lower()
+        if ext in img_exts:
+            items.append(
+                f'<div class="aitem"><a href="{href}" target="_blank">'
+                f'<img src="{href}" alt="{label}" loading="lazy"></a>'
+                f'<a class="mono" href="{href}" target="_blank">{label}</a></div>'
+            )
+        elif ext in vid_exts:
+            items.append(
+                f'<div class="aitem"><video controls preload="metadata" src="{href}"></video>'
+                f'<a class="mono" href="{href}" target="_blank">{label}</a></div>'
+            )
+        elif ext in {".mmd", ".mermaid"}:
+            text = ""
+            if root is not None:
+                with contextlib.suppress(OSError):
+                    text = (root / rel).read_text(encoding="utf-8", errors="replace")[:16000]
+            escaped = html.escape(text)
+            items.append(
+                f'<div class="aitem aitem-wide"><div class="mermaid">{escaped}</div>'
+                f'<details class="mmd-src"><summary>Mermaid source · {label}</summary><pre>{escaped}</pre></details>'
+                f'<a class="mono" href="{href}" target="_blank">{label}</a></div>'
+            )
+        elif ext in {".html", ".htm"}:
+            items.append(
+                f'<div class="aitem aitem-wide"><a class="mono" href="{href}" target="_blank">{label}</a>'
+                f'<details><summary>Preview HTML</summary>'
+                f'<iframe class="aframe" sandbox="allow-scripts" src="{href}" loading="lazy"></iframe>'
+                f'</details></div>'
+            )
+        else:
+            items.append(f'<a class="chip mono" href="{href}" target="_blank">{label}</a>')
+    return f'<div class="subhead">Verification Artifacts</div><div class="alist">{"".join(items)}</div>'
+
+
+def _render_node(result: Result, canaries: dict[str, CanaryRecord], root: Path | None = None) -> str:
+    c = result.check
+    findings = list(result.findings)
+    active = [f for f in findings if not f.disabled]
+    has_crit = any(f.severity == "critical" for f in active)
+    has_warn = any(f.severity in ("warning", "info") for f in active)
+    opened = " open" if (is_red(result.status) or has_crit) else ""
+    enabled_on = check_enabled(c)
+    checked_attr = " checked" if enabled_on else ""
+    layers = ", ".join(dict.fromkeys(r.layer for r in c.rules))
+    summary_text = c.rules[0].text if len(c.rules) == 1 else f"{len(c.rules)} rules ({layers})"
+    dur = "running…" if result.status == "running" else f"{round(result.seconds, 2)}s"
+    rule_items = "".join(
+        f'<div class="ritem"><span><span class="chip">{r.layer}</span> '
+        f'<span class="chip">{r.severity}</span> {html.escape(r.text)}</span>'
+        f'{_canary_badge(r, canaries.get(canary_key(c, r)))}</div>'
+        for r in c.rules
+    )
+    finding_items = "".join(
+        _finding_row(c.id, f) for f in sorted(findings, key=lambda x: SEVERITY_RANK[x.severity])
+    )
+    findings_block = (
+        f'<div class="subhead">Static Analysis Findings</div><div class="flist">{finding_items}</div>'
+        if findings else ""
+    )
+    art_badge = f'<span class="chip art">{_plural(len(result.artifacts), "artifact")}</span>' if result.artifacts else ""
+    art_block = _render_artifacts(result.artifacts, root)
+    fix_html = f'<div class="fix">Fix: <code>{html.escape(c.fix)}</code></div>' if c.fix else ""
+    raw_html = f'<pre>{html.escape(result.output)}</pre>' if result.output else ""
+    cid = html.escape(c.id)
+    return (
+        f'<div class="node" data-failed="{1 if is_red(result.status) else 0}" '
+        f'data-critical="{1 if has_crit else 0}" data-warning="{1 if has_warn else 0}" '
+        f'data-disabled="{1 if not enabled_on else 0}">'
+        f'<span class="mark {result.status}">{ICONS.get(result.status, ICONS["fail"])}</span>'
+        f'<details class="card {result.status}" data-id="{cid}"{opened}>'
+        f'<summary class="row"><div class="left"><div class="cname mono">{cid}</div>'
+        f'<div class="csub">{html.escape(summary_text)}</div></div>'
+        f'<div class="right">{_severity_badges(findings)}{art_badge}<span class="chip">{c.tier}</span>'
+        f'<span class="chip">{dur}</span>'
+        f'<label class="toggle" title="Enable or disable check">'
+        f'<input type="checkbox"{checked_attr} data-toggle-target="{cid}"></label>'
+        f'</div></summary>'
+        f'<div class="body"><div class="subhead">Rules Enforced</div><div class="rlist">{rule_items}</div>'
+        f'{findings_block}{art_block}{fix_html}{raw_html}</div></details></div>'
+    )
+
+
+MERMAID_SCRIPT = """<script type="module">
+try{
+  const {default:mermaid}=await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
+  mermaid.initialize({startOnLoad:false,theme:matchMedia("(prefers-color-scheme:dark)").matches?"dark":"default"});
+  await mermaid.run({querySelector:".mermaid"});
+}catch{}
+</script>"""
+
+
+def render_html(
+    report: Report,
+    results: list[Result] | None = None,
+    canaries: dict[str, CanaryRecord] | None = None,
+    root: Path | None = None,
+) -> str:
+    res_list = results or []
+    can_map = canaries or {}
+    all_findings = [f for r in res_list for f in r.findings]
+    active = [f for f in all_findings if not f.disabled]
+    crit = sum(f.severity == "critical" for f in active)
+    maj = sum(f.severity == "major" for f in active)
+    warn = sum(f.severity in ("warning", "info") for f in active)
+    passed = sum(r.status == "pass" for r in res_list)
+    running_n = sum(r.status == "running" for r in res_list)
+    disabled_n = sum(r.status == "disabled" for r in res_list)
+    if report.running:
+        verdict, pill = f"Running checks ({report.checks - running_n}/{report.checks})", '<span class="pill run">running</span>'
+    elif report.failed:
+        verdict, pill = f"{report.failed} of {report.checks} checks failed", '<span class="pill fail">red</span>'
+    else:
+        verdict, pill = f"All {report.checks} checks passed", '<span class="pill pass">green</span>'
+    if not res_list and report.failed:
+        verdict, pill = f"{report.failed} of {report.checks} checks failed", '<span class="pill fail">red</span>'
+    nodes = "".join(_render_node(r, can_map, root) for r in res_list)
+    meta = (
+        f"{html.escape(report.repo)} · {html.escape(report.branch)} @ "
+        f"<span class='mono'>{html.escape(report.sha)}</span> · {report.stage} tier · "
+        f"{report.platform} · {report.seconds}s · {html.escape(report.finished)}"
+    )
+    filters = (
+        '<div class="filters">'
+        '<button class="fbtn active" data-filter="all">All</button>'
+        '<button class="fbtn" data-filter="failed">Failed</button>'
+        '<button class="fbtn" data-filter="critical">Critical</button>'
+        '<button class="fbtn" data-filter="warning">Warnings</button>'
+        '<button class="fbtn" data-filter="disabled">Disabled</button>'
+        '</div>'
+    )
+    has_mermaid = any(Path(art).suffix.lower() in {".mmd", ".mermaid"} for r in res_list for art in r.artifacts)
+    extra_script = MERMAID_SCRIPT if has_mermaid else ""
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Checks · {html.escape(report.repo)}</title><style>{CSS}</style></head>"
+        f"<body data-running='{1 if report.running else 0}'><main>"
+        f"<div class='head'><div><div class='title-row'><h1>{verdict}</h1>{pill}</div>"
+        f"<div class='meta'>{meta}</div></div>"
+        "<button type='button' class='tbtn uibtn' id='rerunBtn'>Rerun checks</button></div>"
+        f"<div class='bar'><div class='stats'>"
+        f"<span><b>{passed}</b> passed</span><span><b>{report.failed}</b> failed</span>"
+        f"<span><b>{disabled_n}</b> off</span><span>·</span>"
+        f"<span class='pill fail'>{crit} critical</span>"
+        f"<span class='pill major'>{_plural(maj, 'error')}</span>"
+        f"<span class='pill warn'>{_plural(warn, 'warning')}</span></div>{filters}</div>"
+        f"<div class='tree'>{nodes}</div>"
+        "<div class='cmdbar' id='cmdbar'><code id='cmdtext'></code>"
+        "<button type='button' onclick='copyCmd()'>Copy command</button></div>"
+        "<footer><code>scripts/check</code> · <code>checks.json</code> · "
+        "<code>scripts/check --ui</code> to toggle rules live</footer>"
+        f"</main><script>{SCRIPT}</script>{extra_script}</body></html>"
+    )
+
+
+def step_summary(report: Report) -> str:
+    icon = {"pass": "✅", "fail": "❌", "timeout": "⏱️", "skip": "⏭️", "disabled": "⚪"}
+    lines = ["| | Rule | Severity | Layer | Check | Time |", "|---|---|---|---|---|---|"]
+    details: dict[str, str] = {}
+    for row in report.rows:
+        lines.append(
+            f"| {icon.get(row.status, '❌')} | {row.rule} | {row.severity} | {row.layer} | `{row.check}` | {row.seconds}s |"
+        )
+        if is_red(row.status):
+            tail = "\n".join(row.output.splitlines()[-50:])
+            details[row.check] = f"<details open><summary>{row.check}</summary>\n\n```\n{tail}\n```\n\n</details>"
+    return "\n".join(["### Checks", "", *lines, "", *details.values(), ""])
+
+
+def checks_dir(root: Path) -> Path:
+    out = root / ".checks"
+    out.mkdir(exist_ok=True)
+    (out / ".gitignore").write_text("*\n")
+    return out
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_report(root: Path, report: Report, results: list[Result], final: bool) -> Path:
+    out = checks_dir(root)
+    canaries = load_canaries(root)
+    atomic_write(out / "report.json", json.dumps(dataclasses.asdict(report), indent=2) + "\n")
+    page = out / "report.html"
+    atomic_write(page, render_html(report, results, canaries, root))
+    if final:
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with Path(summary).open("a", encoding="utf-8") as handle:
+                handle.write(step_summary(report))
+    return page
+
+
+def print_failures(results: list[Result]) -> None:
+    for result in results:
+        if not is_red(result.status):
+            continue
+        check = result.check
+        print(f"\n✗ {check.id}")
+        for rule in check.rules:
+            print(f"  rule [{rule.layer} · {rule.severity}]: {rule.text}")
+        tail = result.output.splitlines()[-CONSOLE_TAIL:]
+        print("\n".join("    " + line for line in tail) or "    (no output)")
+        if check.fix:
+            print(f"  fix: {check.fix}")
+
+
+def run_canaries(checks: list[Check], root: Path, env: dict[str, str]) -> int:
+    records = load_canaries(root)
+    broken = 0
+    for check in checks:
+        for rule in check.rules:
+            label = f"{check.id}: {rule.text}"[:72]
+            if rule.canary is None:
+                print(f"  - {label}\n      no canary")
+                continue
+            record = prove_canary(check, rule.canary, root, env)
+            records[canary_key(check, rule)] = record
+            broken += record.status != "proven"
+            print(f"  {'✓' if record.status == 'proven' else '✗'} {label}\n      {record.detail}", flush=True)
+    payload = {key: dataclasses.asdict(record) for key, record in records.items()}
+    atomic_write(checks_dir(root) / "canary.json", json.dumps(payload, indent=2) + "\n")
+    return broken
+
+
+def prove_canary(check: Check, canary: Canary, root: Path, env: dict[str, str]) -> CanaryRecord:
+    target = root / canary.path
+    if target.exists():
+        return CanaryRecord("broken", f"{canary.path} already exists; pick an unused canary path")
+    created = [p for p in reversed(target.parents) if not p.exists() and root in p.parents]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(canary.content)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            red_result, raw_red = _evaluate_check_with_raw(check, root, env, artifacts_dir=Path(tmp) / "red")
+        finally:
+            target.unlink()
+            for directory in reversed(created):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
+        if not is_red(red_result.status):
+            return CanaryRecord("broken", f"stayed green with {canary.path} planted")
+        if canary.expect and canary.expect not in red_result.output and canary.expect not in raw_red:
+            return CanaryRecord("broken", f"went red, but the output lacks {canary.expect!r}")
+        green_result, _ = _evaluate_check_with_raw(check, root, env, artifacts_dir=Path(tmp) / "green")
+    if green_result.status != "pass":
+        return CanaryRecord("broken", "still red after removing the canary; fix the check's baseline first")
+    return CanaryRecord("proven", f"red with {canary.path} planted, green once removed")
+
+
+def print_rules(checks: list[Check]) -> None:
+    for tier in TIERS:
+        for check in (c for c in checks if c.tier == tier):
+            state = "on " if check_enabled(check) else "off"
+            for rule in check.rules:
+                print(f"{state} {tier:<7} {rule.severity:<8} {rule.layer:<9} {check.id:<20} {rule.text}")
+
+
+def select(
+    checks: list[Check], args: argparse.Namespace,
+) -> tuple[list[Check], list[Check], list[Check]]:
+    wanted = {part for item in args.only for part in item.split(",") if part}
+    unknown = wanted - {c.id for c in checks}
+    if unknown:
+        raise RegistryError(f"unknown check ids: {', '.join(sorted(unknown))}")
+    limit = TIERS.index(args.tier)
+    chosen = [c for c in checks if (c.id in wanted if wanted else TIERS.index(c.tier) <= limit)]
+    here = current_platform()
+    if args.platform_only:
+        chosen = [c for c in chosen if c.platform == here]
+    disabled = [c for c in chosen if not check_enabled(c)]
+    enabled = [c for c in chosen if check_enabled(c)]
+    runnable = [c for c in enabled if c.platform in ("any", here)]
+    skipped = [c for c in enabled if c not in runnable]
+    return runnable, skipped, disabled
+
+
+ARTIFACT_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mmd": "text/plain; charset=utf-8",
+    ".mermaid": "text/plain; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+}
+
+
+def should_open_browser(args: argparse.Namespace) -> bool:
+    return not args.no_open and os.environ.get("AGENT_READY_NO_BROWSER") != "1"
+
+
+def _allowed_artifacts(root: Path) -> set[str]:
+    allowed: set[str] = set()
+    root_resolved = root.resolve()
+    report_file = checks_dir(root) / "report.json"
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        data = as_object(json.loads(report_file.read_text(encoding="utf-8")))
+        for res_raw in as_list(data.get("results") if data else None) or []:
+            res = as_object(res_raw) or {}
+            for art in as_list(res.get("artifacts")) or []:
+                if isinstance(art, str):
+                    allowed.add(art)
+    art_root = checks_dir(root) / "artifacts"
+    if art_root.is_dir():
+        for path in art_root.rglob("*"):
+            if path.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    allowed.add(path.resolve().relative_to(root_resolved).as_posix())
+    return allowed
+
+
+def _resolve_artifact(root: Path, req_path: str) -> Path | None:
+    rel_req = req_path.lstrip("/")
+    if not rel_req:
+        return None
+    allowed = _allowed_artifacts(root)
+    if rel_req in allowed:
+        candidate = root / rel_req
+    elif rel_req.startswith("artifacts/") and (".checks/" + rel_req) in allowed:
+        candidate = root / ".checks" / rel_req
+    else:
+        return None
+    root_resolved = root.resolve()
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def _serve_state(root: Path) -> bytes:
+    state_file = checks_dir(root) / "report.json"
+    if state_file.is_file():
+        return state_file.read_bytes()
+    return b'{"running": true, "checks": 0, "failed": 0, "results": []}'
+
+
+def _serve_index(root: Path) -> bytes:
+    html_path = checks_dir(root) / "report.html"
+    if html_path.is_file():
+        text = html_path.read_text(encoding="utf-8")
+    else:
+        text = (
+            "<html><head></head><body data-running='1'>Loading..."
+            "<script>setTimeout(()=>location.reload(),400)</script></body></html>"
+        )
+    text = text.replace("</head>", "<script>window.__AGENT_READY_UI__=true;</script></head>", 1)
+    return text.encode("utf-8")
+
+
+def serve_ui(root: Path, args: argparse.Namespace, env: dict[str, str], port: int) -> int:
+    lock = threading.Lock()
+
+    def trigger_run(started: threading.Event | None = None) -> None:
+        if not lock.acquire(blocking=False):
+            if started:
+                started.set()
+            return
+        try:
+            checks = load_registry(root)
+            runnable, skipped, disabled = select(checks, args)
+            start = time.monotonic()
+
+            def on_prog(res: list[Result], running: bool) -> None:
+                rep = build_report(root, args.tier, res, time.monotonic() - start, running=running)
+                write_report(root, rep, res, final=not running)
+                if running and started and not started.is_set():
+                    started.set()
+
+            run_all((runnable, skipped, disabled), root, env, on_progress=on_prog)
+        finally:
+            if started and not started.is_set():
+                started.set()
+            lock.release()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            req_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            if req_path == "/api/state":
+                self._send(200, "application/json", _serve_state(root))
+                return
+            if req_path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", _serve_index(root))
+                return
+            art_file = _resolve_artifact(root, req_path)
+            if art_file is None:
+                self._send(404, "application/json", b'{"error":"not found"}')
+                return
+            ctype = (
+                ARTIFACT_MIME_TYPES.get(art_file.suffix.lower())
+                or mimetypes.guess_type(art_file.name)[0]
+                or "application/octet-stream"
+            )
+            self._send(200, ctype, art_file.read_bytes())
+
+        def do_POST(self) -> None:
+            req_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            if req_path not in ("/api/toggle", "/api/rerun"):
+                self._send(404, "application/json", b'{"error":"not found"}')
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = as_object(json.loads(self.rfile.read(length) or "{}")) or {}
+                if req_path == "/api/toggle":
+                    toggle_entry(root, str(body.get("target", "")), bool(body.get("enabled", True)))
+            except (json.JSONDecodeError, ValueError, RegistryError) as exc:
+                self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                return
+            started = threading.Event()
+            threading.Thread(target=trigger_run, args=(started,), daemon=True).start()
+            started.wait(timeout=2.0)
+            self._send(200, "application/json", b'{"ok":true}')
+
+        def _send(self, code: int, ctype: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    threading.Thread(target=trigger_run, daemon=True).start()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"UI running at {url} (Ctrl+C to stop)", flush=True)
+    if should_open_browser(args):
+        webbrowser.open(url)
+    with contextlib.suppress(KeyboardInterrupt):
+        server.serve_forever()
+    server.server_close()
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="scripts/check", description="Run this repository's checks from checks.json.")
+    parser.add_argument(
+        "tier", nargs="?", default=None, choices=TIERS,
+        help="run checks up to this tier (default: push; ci for --canary/--ui)",
+    )
+    parser.add_argument("--only", action="append", default=[], metavar="ID", help="run only these check ids")
+    parser.add_argument("--staged", action="store_true", help="diff-based checks look at the index (used by the pre-commit hook)")
+    parser.add_argument("--fix", action="store_true", help="run each selected check's fix command, then check")
+    parser.add_argument("--canary", action="store_true", help="plant each rule's canary and prove its check goes red")
+    parser.add_argument("--platform-only", action="store_true", help="run only checks pinned to this platform")
+    parser.add_argument("--list", action="store_true", help="print the rule table")
+    parser.add_argument("--open", action="store_true", help="open the HTML report immediately and live-update")
+    parser.add_argument("--no-open", action="store_true", help="do not open a browser window for --open or --ui")
+    parser.add_argument("--ui", action="store_true", help="serve an interactive local UI for toggling rules live")
+    parser.add_argument("--port", type=int, default=0, help="port for --ui (default: random free port)")
+    parser.add_argument(
+        "--enable", action="append", default=[], metavar="TARGET", help="enable check or check:rule in checks.json",
+    )
+    parser.add_argument(
+        "--disable", action="append", default=[], metavar="TARGET", help="disable check or check:rule in checks.json",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    args.tier = args.tier or ("ci" if (args.canary or args.ui) else "push")
+    root = repo_root()
+    try:
+        for target in args.disable:
+            print(toggle_entry(root, target, False))
+        for target in args.enable:
+            print(toggle_entry(root, target, True))
+        if (args.disable or args.enable) and not args.open and not args.ui and not args.list:
+            return 0
+        checks = load_registry(root)
+        runnable, skipped, disabled = select(checks, args)
+    except RegistryError as exc:
+        print(f"checks.json: {exc}", file=sys.stderr)
+        return 2
+    if args.list:
+        print_rules(checks)
+        return 0
+    ensure_hooks(root)
+    env = dict(os.environ)
+    env.update(CHECK_TIER=args.tier, CHECK_BASE=resolve_base(root), CHECK_STAGED="1" if args.staged else "")
+    if args.ui:
+        return serve_ui(root, args, env, args.port)
+    if args.canary:
+        print(f"canaries for {sum(len(c.rules) for c in runnable)} rules")
+        return 1 if run_canaries(runnable, root, env) else 0
+    if args.fix:
+        for check in runnable:
+            if check.fix:
+                print(f"  fixing {check.id}: {check.fix}", flush=True)
+                execute(check.fix, root, env, check.timeout)
+    print(f"{args.tier} tier: {len(runnable)} checks")
+    start = time.monotonic()
+    opened = False
+
+    def on_progress(res: list[Result], running: bool) -> None:
+        nonlocal opened
+        rep = build_report(root, args.tier, res, time.monotonic() - start, running=running)
+        page = write_report(root, rep, res, final=not running)
+        if args.open and not opened and should_open_browser(args):
+            opened = True
+            webbrowser.open(page.as_uri())
+
+    results = run_all((runnable, skipped, disabled), root, env, on_progress=on_progress)
+    report = build_report(root, args.tier, results, time.monotonic() - start, running=False)
+    print_failures(results)
+    passed = sum(r.status == "pass" for r in results)
+    summary = f"{passed} passed, {report.failed} failed, {len(skipped)} skipped in {report.seconds}s"
+    print(f"\n{summary}. Report: .checks/report.html")
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
