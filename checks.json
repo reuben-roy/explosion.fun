@@ -1,0 +1,219 @@
+{
+  "checks": [
+    {
+      "id": "no-new-comments",
+      "tier": "commit",
+      "run": "scripts/checks/no-new-comments",
+      "rules": [
+        {
+          "rule": "New code carries no comments except tool directives and comments citing an external constraint's URL.",
+          "layer": "lint",
+          "canary": {
+            "path": "__canary__.js",
+            "content": "// narrates the next line\nexport const canary = 1;\n",
+            "expect": "new comment"
+          }
+        }
+      ]
+    },
+    {
+      "id": "no-unsolicited-markdown",
+      "tier": "commit",
+      "run": "scripts/checks/no-unsolicited-markdown",
+      "rules": [
+        {
+          "rule": "No unsolicited markdown files outside approved docs and agent directories.",
+          "layer": "lint",
+          "canary": {
+            "path": "__canary_notes__.md",
+            "content": "# scratch note\n",
+            "expect": "unsolicited markdown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "baseline-ratchet",
+      "tier": "commit",
+      "run": "scripts/checks/baseline-ratchet",
+      "rules": [
+        {
+          "rule": "Baseline debt files and suppressions never grow.",
+          "layer": "lint",
+          "canary": {
+            "path": ".checks-baselines.canary.json",
+            "content": "{\"baselines\": [{\"name\": \"canary\", \"glob\": \"checks.json\", \"pattern\": \"checks\", \"max\": 0}]}\n",
+            "expect": "exceeded max"
+          }
+        }
+      ]
+    },
+    {
+      "id": "secrets",
+      "tier": "commit",
+      "run": "scripts/checks/secrets",
+      "rules": [
+        {
+          "rule": "Commits carry no credentials or keys.",
+          "layer": "security"
+        }
+      ]
+    },
+    {
+      "id": "shellcheck",
+      "tier": "push",
+      "run": "scripts/checks/shellcheck",
+      "rules": [
+        {
+          "rule": "Shell scripts pass shellcheck.",
+          "layer": "lint",
+          "canary": {
+            "path": "__canary__.sh",
+            "content": "#!/bin/sh\necho $1\n",
+            "expect": "SC2086"
+          }
+        }
+      ]
+    },
+    {
+      "id": "actionlint",
+      "tier": "push",
+      "run": "scripts/checks/actionlint",
+      "rules": [
+        {
+          "rule": "GitHub workflow files are valid.",
+          "layer": "lint",
+          "canary": {
+            "path": ".github/workflows/__canary__.yml",
+            "content": "on: push\njobs:\n  canary:\n    steps:\n      - run: true\n",
+            "expect": "runs-on"
+          }
+        }
+      ]
+    },
+    {
+      "id": "tsc",
+      "tier": "commit",
+      "run": "scripts/checks/legacy-diagnostics tsc",
+      "rules": [
+        {
+          "rule": "Strict JavaScript type diagnostics stay within the per-file baseline.",
+          "layer": "types",
+          "canary": {
+            "path": "src/__canary__.js",
+            "content": "Math.abs(\"not a number\");\n",
+            "expect": "TS2345"
+          }
+        }
+      ]
+    },
+    {
+      "id": "eslint",
+      "tier": "commit",
+      "run": "node_modules/.bin/eslint src scripts tests eslint.config.mjs -f json",
+      "rules": [
+        {
+          "rule": "Next.js and JavaScript rules reject new lint errors.",
+          "layer": "lint",
+          "canary": {
+            "path": "src/__canary__.js",
+            "content": "export function canary() {\n  debugger;\n}\n",
+            "expect": "no-debugger"
+          }
+        },
+        {
+          "rule": "Browser components keep Node APIs on the server.",
+          "layer": "boundary",
+          "canary": {
+            "path": "src/components/__canary__.js",
+            "content": "\"use client\";\nimport fs from \"node:fs\";\nexport default fs;\n",
+            "expect": "Read files and use Node APIs"
+          }
+        }
+      ],
+      "fix": "node_modules/.bin/eslint src scripts tests eslint.config.mjs --fix"
+    },
+    {
+      "id": "prettier",
+      "tier": "commit",
+      "run": "scripts/checks/legacy-diagnostics prettier",
+      "rules": [
+        {
+          "rule": "New and edited source files match Prettier formatting.",
+          "layer": "format",
+          "canary": {
+            "path": "src/__canary__.js",
+            "content": "export const canary   =   1\n",
+            "expect": "__canary__"
+          }
+        }
+      ],
+      "fix": "node_modules/.bin/prettier --write 'src/**/*.{js,css}' 'scripts/*.{js,mjs}' 'tests/**/*.{js,mjs,cjs,ts}' eslint.config.mjs checks.json knip.json tsconfig.checks.json"
+    },
+    {
+      "id": "knip",
+      "tier": "push",
+      "run": "scripts/checks/legacy-diagnostics knip",
+      "rules": [
+        {
+          "rule": "New unresolved imports, unused files, exports, and dependencies fail Knip.",
+          "layer": "lint",
+          "canary": {
+            "path": "src/__canary__.js",
+            "content": "export const canary = 1;\n",
+            "expect": "__canary__"
+          }
+        }
+      ]
+    },
+    {
+      "id": "test",
+      "tier": "push",
+      "run": "npm run test",
+      "rules": [
+        {
+          "rule": "Unit and property tests verify Takeout parsing and scoring.",
+          "layer": "test",
+          "canary": {
+            "path": "tests/__canary__.test.js",
+            "content": "import { expect, test } from \"vitest\";\n\ntest(\"canary\", () => {\n  expect(1).toBe(2);\n});\n",
+            "expect": "canary"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ruff",
+      "tier": "push",
+      "run": "scripts/checks/legacy-diagnostics ruff",
+      "rules": [
+        {
+          "rule": "Offline Python tools reject new syntax, import and bugbear findings.",
+          "layer": "lint",
+          "canary": {
+            "path": "scripts/time-management/__canary__.py",
+            "content": "import os\n",
+            "expect": "F401"
+          }
+        }
+      ]
+    },
+    {
+      "id": "verify-smoke",
+      "tier": "ci",
+      "run": "scripts/checks/verify-smoke.sh",
+      "timeout": 300,
+      "rules": [
+        {
+          "rule": "The static export serves core routes and the source CV.",
+          "layer": "verify",
+          "canary": {
+            "path": "tests/smoke/__canary__.sh",
+            "content": "#!/bin/sh\n\"$1\" check /cv/ \"this text is absent from the CV\"\n",
+            "expect": "FAIL pattern absent"
+          }
+        }
+      ]
+    }
+  ]
+}
