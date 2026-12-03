@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import fnmatch
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_FILENAMES = {
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE.md",
+    "SECURITY.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "SKILL.md",
+}
+DEFAULT_DIRS = {"docs", ".github", ".claude", ".cursor", ".agents"}
+MD_EXTENSIONS = (".md", ".mdx")
+
+
+def git_z(*args: str) -> list[str]:
+    proc = subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return []
+    return [item for item in proc.stdout.split("\0") if item]
+
+
+def has_head() -> bool:
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True, check=False).returncode == 0
+
+
+def added_markdown() -> list[str]:
+    staged = os.environ.get("CHECK_STAGED") == "1"
+    paths: set[str] = set()
+    if staged:
+        paths.update(git_z("diff", "--cached", "--name-only", "--diff-filter=AR", "-z", "--"))
+    else:
+        if has_head():
+            base = os.environ.get("CHECK_BASE") or "HEAD"
+            paths.update(git_z("diff", "--name-only", "--diff-filter=AR", "-z", base, "--"))
+        else:
+            paths.update(git_z("diff", "--cached", "--name-only", "--diff-filter=AR", "-z", "--"))
+        paths.update(git_z("ls-files", "--others", "--exclude-standard", "-z"))
+    return sorted(p for p in paths if Path(p).suffix.lower() in MD_EXTENSIONS)
+
+
+def exempt(paths: list[str]) -> set[str]:
+    if not paths:
+        return set()
+    out = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "check-attr", "-z", "linguist-generated", "linguist-vendored", "--stdin"],
+        input="\0".join(paths) + "\0",
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split("\0")
+    triples = zip(out[0::3], out[1::3], out[2::3])
+    return {path for path, _, value in triples if value in ("set", "true")}
+
+
+def extra_globs() -> list[str]:
+    globs: list[str] = []
+    cfg = Path(".checks-md-allowlist")
+    if cfg.is_file():
+        for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                globs.append(line)
+    env_val = os.environ.get("ALLOWED_MARKDOWN_GLOBS", "")
+    for part in env_val.replace(":", ",").split(","):
+        cleaned = part.strip()
+        if cleaned:
+            globs.append(cleaned)
+    return globs
+
+
+def is_allowed(path: str, globs: list[str]) -> bool:
+    p = Path(path)
+    if p.name in DEFAULT_FILENAMES or (set(p.parts[:-1]) & DEFAULT_DIRS):
+        return True
+    for pattern in globs:
+        if pattern.endswith("/**") and path.startswith(pattern[:-2]):
+            return True
+        if fnmatch.fnmatch(path, pattern):
+            return True
+    return False
+
+
+def main() -> int:
+    candidates = added_markdown()
+    skip = exempt(candidates)
+    globs = extra_globs()
+    blocked = [p for p in candidates if p not in skip and not is_allowed(p, globs)]
+    if not blocked:
+        return 0
+    for path in blocked:
+        print(f"{path}: unsolicited markdown file")
+    print(
+        f"\n{len(blocked)} unsolicited markdown file(s).\n"
+        "Fix: delete ad-hoc markdown notes and move constraints into code, types, lint rules, or tests.\n"
+        "Put durable documentation under docs/, or add an approved pattern to .checks-md-allowlist "
+        "(or ALLOWED_MARKDOWN_GLOBS)."
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+---
+description: Enforce agent-ready checks, rule registry, and determinism pyramid
+alwaysApply: true
+---
+
+This repository uses `scripts/check` and `checks.json` as its mechanical source of truth.
+
+- Run `scripts/check commit`, `scripts/check push`, or `scripts/check ci` to verify changes, and inspect `checks.json` to see active rules, severities, and canaries.
+- Never bypass git hooks (`--no-verify`, `-n`, or overriding `core.hooksPath`). Fix the underlying issue `scripts/check` reports.
+- When fixing a bug or taking a user correction, climb the determinism pyramid: prefer a type, boundary, lint rule, or deterministic test in `checks.json` (with a canary) over prose instructions or comments.

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+driver=$1
+artifacts=$2
+
+"$driver" check / /projects /blog /cv
+"$driver" check /cv/ '<title>CV | Reuben Roy' '"@type":"Person"'
+"$driver" snapshot /cv.md --out "$artifacts/cv"
+cmp "$artifacts/cv.body.html" src/content/cv.md
+"$driver" check /projects/ auto-apply
+"$driver" check /projects/auto-apply/ 'Auto-Apply'
+"$driver" check /blog/ 'Smoke Review'
+"$driver" check /blog/post/smoke-review/ 'Smoke review content'
+"$driver" check /side-track/ 'Side-Track'
+"$driver" snapshot / --out "$artifacts/home"

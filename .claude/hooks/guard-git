@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import shlex
+import sys
+from typing import Callable, NamedTuple, cast
+
+SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", ";;", "|&"}
+WRAPPERS = {"command", "sudo", "env", "exec", "time", "nohup"}
+VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+LOOP = "Hooks are this repo's feedback loop. Run scripts/check, apply the fixes it prints, then retry."
+DISCARD = "This discards work that may not be yours. Ask the owner to run it."
+
+
+def simple_commands(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    commands: list[list[str]] = [[]]
+    try:
+        for token in lexer:
+            if token in SEPARATORS:
+                commands.append([])
+            else:
+                commands[-1].append(token)
+    except ValueError:
+        return [command.split()]
+    return [c for c in commands if c]
+
+
+def git_invocation(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    i = 0
+    while i < len(tokens) and (("=" in tokens[i] and not tokens[i].startswith("-")) or tokens[i] in WRAPPERS):
+        i += 1
+    if i >= len(tokens) or tokens[i].rsplit("/", 1)[-1] != "git":
+        return None
+    i += 1
+    config: list[str] = []
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] == "-c" and i + 1 < len(tokens):
+            config.append(tokens[i + 1])
+        i += 2 if tokens[i] in VALUE_OPTIONS else 1
+    return config, tokens[i:]
+
+
+class Call(NamedTuple):
+    config: list[str]
+    sub: str
+    args: list[str]
+
+    @property
+    def flags(self) -> str:
+        return "".join(a[1:] for a in self.args if a.startswith("-") and not a.startswith("--"))
+
+
+def sets_hooks_path(call: Call) -> bool:
+    lowered = [a.lower() for a in call.args]
+    if call.sub != "config" or "core.hookspath" not in lowered:
+        return False
+    return lowered.index("core.hookspath") < len(lowered) - 1 or any(a.startswith("--unset") for a in lowered)
+
+
+VERIFYING = ("commit", "merge", "rebase", "cherry-pick", "am", "push")
+RULES: list[tuple[Callable[[Call], bool], str]] = [
+    (lambda c: any(k.lower().startswith("core.hookspath") for k in c.config),
+     f"Overriding core.hooksPath skips the repo's hooks. {LOOP}"),
+    (sets_hooks_path, f"core.hooksPath stays at .githooks. {LOOP}"),
+    (lambda c: c.sub in VERIFYING and "--no-verify" in c.args, f"--no-verify skips the repo's hooks. {LOOP}"),
+    (lambda c: c.sub == "commit" and "n" in c.flags, f"-n skips the repo's hooks. {LOOP}"),
+    (lambda c: c.sub == "push" and ("--force" in c.args or "f" in c.flags or any(a.startswith("+") for a in c.args)),
+     "Force pushes rewrite shared history. Use --force-with-lease on your own branch, or push a new commit."),
+    (lambda c: c.sub == "reset" and "--hard" in c.args, f"git reset --hard: {DISCARD}"),
+    (lambda c: c.sub == "clean" and "f" in c.flags, f"git clean -f: {DISCARD}"),
+    (lambda c: c.sub == "branch" and "D" in c.flags, f"git branch -D: {DISCARD}"),
+    (lambda c: c.sub == "checkout" and "." in c.args, f"git checkout .: {DISCARD}"),
+    (lambda c: c.sub == "restore" and "." in c.args and ("--staged" not in c.args or "--worktree" in c.args),
+     f"git restore .: {DISCARD}"),
+]
+
+
+def verdict(config: list[str], argv: list[str]) -> str | None:
+    call = Call(config, argv[0] if argv else "", argv[1:])
+    return next((message for matches, message in RULES if matches(call)), None)
+
+
+def main() -> int:
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        return 0
+    command = ""
+    if isinstance(payload, dict):
+        data = cast("dict[str, object]", payload)
+        tool_input = data.get("tool_input")
+        if isinstance(tool_input, dict):
+            command = str(cast("dict[str, object]", tool_input).get("command", ""))
+        elif "command" in data:
+            command = str(data.get("command", ""))
+    for tokens in simple_commands(command):
+        found = git_invocation(tokens)
+        reason = verdict(*found) if found else None
+        if reason:
+            print(f"Blocked by .claude/hooks/guard-git. {reason}", file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

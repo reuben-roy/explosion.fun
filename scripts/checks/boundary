@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import ast
+import fnmatch
+import json
+import posixpath
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+
+CONFIG_FILES = (".checks-boundaries.json", ".checks-boundaries.canary.json")
+JS_TS_EXTS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+SUPPORTED_EXTS = JS_TS_EXTS | {".py", ".go", ".rs"}
+
+JS_STATIC_RE = re.compile(
+    r"""(?m)^[ \t]*(import|export)\b(?=[ \t]+(?!type\b))[^;'"{}]*?(?:\{[^}]*\}[^;'"{}]*?)?\bfrom[ \t]+(["'])([^"']+)\2"""
+)
+JS_SIDE_EFFECT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(["'])([^"']+)\1""")
+JS_DYNAMIC_RE = re.compile(r"""\bimport[ \t]*\([ \t]*(["'])([^"']+)\1[ \t]*\)""")
+JS_REQUIRE_RE = re.compile(r"""\brequire[ \t]*\([ \t]*(["'])([^"']+)\1[ \t]*\)""")
+
+GO_IMPORT_BLOCK_RE = re.compile(r"""\bimport\s*\((.*?)\)""", re.DOTALL)
+GO_IMPORT_STR_RE = re.compile(r'"([^"]+)"')
+GO_IMPORT_SINGLE_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(?:[A-Za-z_.]\w*[ \t]+)?"([^"]+)\"""")
+
+RUST_USE_RE = re.compile(r"""(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use[ \t]+([^;]+);""")
+RUST_EXTERN_RE = re.compile(r"""(?m)^[ \t]*(?:pub[ \t]+)?extern[ \t]+crate[ \t]+([A-Za-z0-9_]+)""")
+
+
+def matches_glob(value: str, pattern: str) -> bool:
+    if "**" not in pattern:
+        return fnmatch.fnmatch(value, pattern)
+    parts = ["\\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("\\Z")
+    return re.match("".join(parts), value) is not None
+
+
+def matches_any(value: str, patterns: list[str]) -> bool:
+    return any(matches_glob(value, pat) for pat in patterns)
+
+
+def _strip_comments(source: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            out.extend("  ")
+            i += 2
+            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i + 1 < n:
+                out.extend("  ")
+                i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _resolve_js_candidates(file_path: str, spec: str) -> list[str]:
+    candidates = [spec]
+    if spec.startswith(("./", "../")) or spec in (".", ".."):
+        parent = Path(file_path).parent.as_posix()
+        resolved = posixpath.normpath(posixpath.join(parent, spec))
+        candidates.extend([resolved, resolved + "/index"])
+        ext = Path(resolved).suffix
+        if ext in JS_TS_EXTS:
+            candidates.append(resolved[:-len(ext)])
+    return candidates
+
+
+def _extract_js_ts(file_path: str, source: str) -> list[tuple[int, str, list[str]]]:
+    cleaned = _strip_comments(source)
+    found: list[tuple[int, str, list[str]]] = []
+    for regex, group_idx in (
+        (JS_STATIC_RE, 3),
+        (JS_SIDE_EFFECT_RE, 2),
+        (JS_DYNAMIC_RE, 2),
+        (JS_REQUIRE_RE, 2),
+    ):
+        for match in regex.finditer(cleaned):
+            spec = match.group(group_idx)
+            line = _line_at(cleaned, match.start(group_idx))
+            found.append((line, spec, _resolve_js_candidates(file_path, spec)))
+    return found
+
+
+def _py_import_from(node: ast.ImportFrom, base_parts: list[str]) -> tuple[int, str, list[str]] | None:
+    mod = node.module or ""
+    if node.level > 0:
+        up = node.level - 1
+        if up > len(base_parts):
+            return None
+        rel_parts = base_parts[: len(base_parts) - up]
+        if mod:
+            rel_parts.extend(mod.split("."))
+        rel_base = "/".join(rel_parts)
+        dot_base = ".".join(rel_parts)
+        candidates = [rel_base, dot_base, rel_base + "/__init__"] if rel_base else []
+        for alias in node.names:
+            if alias.name != "*":
+                candidates.append(f"{rel_base}/{alias.name}" if rel_base else alias.name)
+                candidates.append(f"{dot_base}.{alias.name}" if dot_base else alias.name)
+        return node.lineno, "." * node.level + mod, candidates
+    candidates = [mod, mod.replace(".", "/")] if mod else []
+    for alias in node.names:
+        if mod and alias.name != "*":
+            candidates.extend([f"{mod}.{alias.name}", f"{mod.replace('.', '/')}/{alias.name}"])
+    return node.lineno, mod, candidates
+
+
+def _extract_py(file_path: str, source: str) -> list[tuple[int, str, list[str]]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    found: list[tuple[int, str, list[str]]] = []
+    base_parts = list(Path(file_path).parent.parts)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.append((node.lineno, alias.name, [alias.name, alias.name.replace(".", "/")]))
+        elif isinstance(node, ast.ImportFrom):
+            entry = _py_import_from(node, base_parts)
+            if entry is not None:
+                found.append(entry)
+    return found
+
+
+def _extract_go(source: str) -> list[tuple[int, str, list[str]]]:
+    cleaned = _strip_comments(source)
+    found: list[tuple[int, str, list[str]]] = []
+    for block in GO_IMPORT_BLOCK_RE.finditer(cleaned):
+        body = block.group(1)
+        base_offset = block.start(1)
+        for item in GO_IMPORT_STR_RE.finditer(body):
+            pkg = item.group(1)
+            found.append((_line_at(cleaned, base_offset + item.start(1)), pkg, [pkg]))
+    for match in GO_IMPORT_SINGLE_RE.finditer(cleaned):
+        pkg = match.group(1)
+        found.append((_line_at(cleaned, match.start(1)), pkg, [pkg]))
+    return found
+
+
+def _extract_rust(source: str) -> list[tuple[int, str, list[str]]]:
+    cleaned = _strip_comments(source)
+    found: list[tuple[int, str, list[str]]] = []
+    for match in RUST_USE_RE.finditer(cleaned):
+        spec = " ".join(match.group(1).split())
+        slash = spec.split("{", 1)[0].rstrip(":").replace("::", "/")
+        found.append((_line_at(cleaned, match.start(1)), spec, [spec, slash]))
+    for match in RUST_EXTERN_RE.finditer(cleaned):
+        crate = match.group(1)
+        found.append((_line_at(cleaned, match.start(1)), crate, [crate]))
+    return found
+
+
+def extract_imports(file_path: str, source: str) -> list[tuple[int, str, list[str]]]:
+    ext = Path(file_path).suffix.lower()
+    if ext in JS_TS_EXTS:
+        return _extract_js_ts(file_path, source)
+    if ext == ".py":
+        return _extract_py(file_path, source)
+    if ext == ".go":
+        return _extract_go(source)
+    if ext == ".rs":
+        return _extract_rust(source)
+    return []
+
+
+def load_rules() -> list[dict[str, object]]:
+    rules: list[dict[str, object]] = []
+    for cfg_name in CONFIG_FILES:
+        cfg_path = Path(cfg_name)
+        if not cfg_path.is_file():
+            continue
+        data = cast("object", json.loads(cfg_path.read_text(encoding="utf-8")))
+        if isinstance(data, dict):
+            raw_rules = cast("dict[str, object]", data).get("rules")
+            if isinstance(raw_rules, list):
+                for item in cast("list[object]", raw_rules):
+                    if isinstance(item, dict):
+                        rules.append(cast("dict[str, object]", item))
+    return rules
+
+
+def _str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(x) for x in cast("list[object]", value)]
+
+
+def main() -> int:
+    if not any(Path(cfg).is_file() for cfg in CONFIG_FILES):
+        return 0
+    rules = load_rules()
+    if not rules:
+        return 0
+    proc = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        capture_output=True, text=True, check=False,
+    )
+    files = [item for item in proc.stdout.split("\0") if item and Path(item).suffix.lower() in SUPPORTED_EXTS]
+    violations: list[str] = []
+    for file_path in sorted(files):
+        matching_rules = [r for r in rules if matches_any(file_path, _str_list(r.get("from")))]
+        if not matching_rules:
+            continue
+        path = Path(file_path)
+        if not path.is_file():
+            continue
+        imports = extract_imports(file_path, path.read_text(encoding="utf-8", errors="replace"))
+        for rule in matching_rules:
+            rule_name = str(rule.get("name") or "boundary")
+            forbid = _str_list(rule.get("forbid"))
+            msg = str(rule.get("message") or "forbidden boundary import")
+            for line_no, spec, candidates in imports:
+                if any(matches_any(cand, forbid) for cand in candidates):
+                    violations.append(f"{file_path}:{line_no}: [{rule_name}] forbidden import '{spec}': {msg}")
+    if violations:
+        print("\n".join(violations))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

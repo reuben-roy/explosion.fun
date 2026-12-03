@@ -1,0 +1,15 @@
+{
+  "entry": [
+    "scripts/*.{js,mjs}",
+    "tests/**/*.test.{js,ts}",
+    "tests/smoke/*.{mjs,cjs}",
+    "next.config.{js,mjs}",
+    "src/app/**/SolarSystemClient.js"
+  ],
+  "project": [
+    "src/**/*.js",
+    "scripts/*.{js,mjs}",
+    "tests/**/*.{js,mjs,cjs,ts}"
+  ],
+  "ignoreDependencies": ["eslint", "eslint-config-next", "prettier"]
+}

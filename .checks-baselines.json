@@ -1,0 +1,39 @@
+{
+  "baselines": [
+    {
+      "path": "eslint-suppressions.json",
+      "max": 0
+    },
+    {
+      "path": "eslint-suppressions.json"
+    },
+    {
+      "path": ".checks-debt/knip.json",
+      "max": 14
+    },
+    {
+      "path": ".checks-debt/knip.json"
+    },
+    {
+      "path": ".checks-debt/prettier.json",
+      "max": 127
+    },
+    {
+      "path": ".checks-debt/prettier.json"
+    },
+    {
+      "path": ".checks-debt/ruff.json",
+      "max": 26
+    },
+    {
+      "path": ".checks-debt/ruff.json"
+    },
+    {
+      "path": ".checks-debt/tsc.json",
+      "max": 1015
+    },
+    {
+      "path": ".checks-debt/tsc.json"
+    }
+  ]
+}
