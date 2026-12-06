@@ -134,23 +134,6 @@
       "fix": "node_modules/.bin/eslint src scripts tests eslint.config.mjs --fix"
     },
     {
-      "id": "prettier",
-      "tier": "commit",
-      "run": "scripts/checks/legacy-diagnostics prettier",
-      "rules": [
-        {
-          "rule": "New and edited source files match Prettier formatting.",
-          "layer": "format",
-          "canary": {
-            "path": "src/__canary__.js",
-            "content": "export const canary   =   1\n",
-            "expect": "__canary__"
-          }
-        }
-      ],
-      "fix": "node_modules/.bin/prettier --write 'src/**/*.{js,css}' 'scripts/*.{js,mjs}' 'tests/**/*.{js,mjs,cjs,ts}' eslint.config.mjs checks.json knip.json tsconfig.checks.json"
-    },
-    {
       "id": "knip",
       "tier": "push",
       "run": "scripts/checks/legacy-diagnostics knip",

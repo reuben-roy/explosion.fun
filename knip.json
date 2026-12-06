@@ -11,5 +11,5 @@
     "scripts/*.{js,mjs}",
     "tests/**/*.{js,mjs,cjs,ts}"
   ],
-  "ignoreDependencies": ["eslint", "eslint-config-next", "prettier"]
+  "ignoreDependencies": ["eslint", "eslint-config-next"]
 }
