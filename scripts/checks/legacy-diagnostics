@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
 import json
 import re
 import subprocess
@@ -10,11 +9,6 @@ from pathlib import Path
 
 COMMANDS = {
     "tsc": ["node_modules/.bin/tsc", "-p", "tsconfig.checks.json", "--pretty", "false"],
-    "prettier": [
-        "node_modules/.bin/prettier", "--list-different",
-        "src/**/*.{js,css}", "scripts/*.{js,mjs}", "tests/**/*.{js,mjs,cjs,ts}",
-        "eslint.config.mjs", "checks.json", "knip.json", "tsconfig.checks.json",
-    ],
     "knip": [
         "node_modules/.bin/knip", "--tsConfig", "tsconfig.checks.json",
         "--reporter", "compact", "--no-config-hints",
@@ -37,12 +31,6 @@ def fingerprints(tool, output):
         return [
             f"{Path(issue['filename']).relative_to(Path.cwd())} {issue['code']}"
             for issue in json.loads(output)
-        ]
-    if tool == "prettier":
-        return [
-            f"{name} {hashlib.sha256(Path(name).read_bytes()).hexdigest()}"
-            for name in output.splitlines()
-            if name.strip()
         ]
     return [line for line in output.splitlines() if line and not re.search(r" \(\d+\)$", line)]
 

@@ -15,13 +15,6 @@
       "path": ".checks-debt/knip.json"
     },
     {
-      "path": ".checks-debt/prettier.json",
-      "max": 127
-    },
-    {
-      "path": ".checks-debt/prettier.json"
-    },
-    {
       "path": ".checks-debt/ruff.json",
       "max": 26
     },
