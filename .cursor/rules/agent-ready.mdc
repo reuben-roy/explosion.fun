@@ -3,7 +3,7 @@ description: Enforce agent-ready checks, rule registry, and determinism pyramid
 alwaysApply: true
 ---
 
-This repository uses `scripts/check` and `checks.json` as its mechanical source of truth.
+Run the approved Agent Ready gate after committing. Read `.checks/decision.html` and disclose any missing evidence. Leave baseline approval and protected settings to the owner.
 
 - Run `scripts/check commit`, `scripts/check push`, or `scripts/check ci` to verify changes, and inspect `checks.json` to see active rules, severities, and canaries.
 - Never bypass git hooks (`--no-verify`, `-n`, or overriding `core.hooksPath`). Fix the underlying issue `scripts/check` reports.

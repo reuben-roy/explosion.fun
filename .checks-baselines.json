@@ -12,21 +12,24 @@
       "max": 14
     },
     {
-      "path": ".checks-debt/knip.json"
+      "path": ".checks-debt/knip.json",
+      "initial_sha256": "d33b7bc55a0dacf6688aea54e9ee77fd522a7117dc488f979741ed35eef56b18"
     },
     {
       "path": ".checks-debt/ruff.json",
       "max": 26
     },
     {
-      "path": ".checks-debt/ruff.json"
+      "path": ".checks-debt/ruff.json",
+      "initial_sha256": "2be084d50d7022cb87e5b1430556fdbeb61253b6a2e0ef70967d5fc419417a32"
     },
     {
       "path": ".checks-debt/tsc.json",
       "max": 1015
     },
     {
-      "path": ".checks-debt/tsc.json"
+      "path": ".checks-debt/tsc.json",
+      "initial_sha256": "ebcc9d2a46b57904ae5591d1e52f40dcdf58ffa65db236880f49bea7c55d2c25"
     }
   ]
 }

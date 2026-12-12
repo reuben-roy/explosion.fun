@@ -1,2 +1,17 @@
 #!/bin/sh
-exec "$(git rev-parse --show-toplevel)/scripts/check" push
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+ref=refs/agent-ready/approved
+if ! git show-ref --verify --quiet "$ref"; then
+  exec scripts/check push
+fi
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" != "$(git rev-parse HEAD)" ]; then
+    echo "Cannot verify $local_ref to $remote_ref ($remote_sha). Push the checked-out commit only." >&2
+    exit 1
+  fi
+done
+gate=$(mktemp)
+trap 'rm -f "$gate"' EXIT
+git show "$ref:scripts/gate" > "$gate"
+python3 -I "$gate" --base "$ref"

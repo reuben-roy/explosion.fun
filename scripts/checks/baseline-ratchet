@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -65,7 +66,7 @@ def _count_eslint(obj: dict[str, object]) -> int | None:
             if not isinstance(rule_val, dict):
                 return None
             count_val = cast("dict[str, object]", rule_val).get("count")
-            if not _is_int(count_val):
+            if not _is_int(count_val) or cast("int", count_val) < 0:
                 return None
             saw_entry = True
             total += cast("int", count_val)
@@ -131,6 +132,7 @@ def check_path_entry(entry: dict[str, object], staged: bool, base_ref: str, fail
     raw_cur = read_current(path_str, staged)
     current = count_baseline(path_str, raw_cur) if raw_cur is not None else 0
     if current is None:
+        failures.append(f"{label}: cannot parse current baseline")
         return
     max_raw = entry.get("max")
     if _is_int(max_raw):
@@ -141,10 +143,14 @@ def check_path_entry(entry: dict[str, object], staged: bool, base_ref: str, fail
             print(f"{label}: {current}/{max_val} (ratchet can tighten by {max_val - current})")
         return
     raw_base = read_base(path_str, base_ref)
-    if raw_base is None:
-        return
-    base = count_baseline(path_str, raw_base)
+    if raw_base is None and raw_cur is not None and entry.get("initial_sha256"):
+        if read_base(".checks-baselines.json", base_ref) is None:
+            if hashlib.sha256(raw_cur.encode()).hexdigest() != entry["initial_sha256"]:
+                failures.append(f"{label}: restore the original diagnostic file for initial setup")
+            return
+    base = count_baseline(path_str, raw_base) if raw_base is not None else 0
     if base is None:
+        failures.append(f"{label}: cannot parse trusted baseline")
         return
     if current > base:
         failures.append(f"{path_str}: baseline grew from {base} to {current} (+{current - base})")
