@@ -57,3 +57,14 @@ test("My Activity uploads normalize title and domain", () => {
     { title: "Example", domain: "example.com", durationSeconds: 60 },
   ]);
 });
+
+test("Goal domains credit the site and its subdomains only", () => {
+  const hosts = ["github.com", "docs.github.com", "notgithub.com", "github.com.example.org"];
+  const visits = parseAutoDetect(hosts.map((host, index) => ({
+    url: `https://${host}/`,
+    time_usec: (1_700_000_000 + index * 60) * 1_000_000,
+  })));
+  const entries = categorizeEntries(visits, [{ id: 1, domains: ["GitHub.com"] }]);
+  expect(entries.map((entry: { isGoalAligned: boolean }) => entry.isGoalAligned)).toEqual([true, true, false, false]);
+  expect(aggregateByDay(entries)[0].goalTime).toBe(120);
+});
