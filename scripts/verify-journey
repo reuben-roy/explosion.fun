@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Replay a state model against a local application and save observed evidence."""
+from __future__ import annotations
+
+import argparse
+import http.client
+import importlib
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import quote, urlsplit
+
+Data = dict[str, Any]
+
+
+def request(url: str, method: str, body: object, expected: int = 200) -> Data:
+    parsed = urlsplit(url)
+    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Use an HTTP loopback test endpoint")
+    connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
+    try:
+        path = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+        connection.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != expected:
+            raise ValueError(f"Expected HTTP {expected}, received {response.status}")
+        return json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def native(spec: Data, step: Data) -> str:
+    session = spec["session"].rstrip("/")
+
+    def element(name: str) -> str:
+        result = request(session + "/element", "POST", {"using": "accessibility id", "value": name})
+        return session + "/element/" + quote(result["value"]["element-6066-11e4-a52e-4f735466cecf"], safe="")
+
+    if "tap" in step:
+        request(element(step["tap"]) + "/click", "POST", {})
+    return str(
+        request(element(spec["state"]) + "/text", "GET", None)["value"])
+
+
+def observe(spec: Data, step: Data) -> str:
+    if spec["driver"] == "api":
+        response = request(spec["url"] + step["path"], step.get("method", "GET"), step.get("body"), step.get("status", 200))
+        return str(response[spec["state"]])
+    if spec["driver"] in ("desktop", "mobile"):
+        return native(spec, step)
+    if spec["driver"] == "command" and isinstance(spec["run"], list):
+        proc = subprocess.run(cast("list[str]", spec["run"]), input=json.dumps(step), text=True, check=True,
+                              stdout=subprocess.PIPE, timeout=30)
+        return str(json.loads(proc.stdout)[spec["state"]])
+    raise ValueError("Unknown driver or invalid command")
+
+
+def replay(spec: Data, folder: Path, driver: Callable[[Data], str]) -> None:
+    trace: list[Data] = []
+    state = spec["initial"]
+    if not spec["steps"]:
+        raise ValueError("An empty journey cannot prove behavior")
+    for step in spec["steps"]:
+        event = step["event"]
+        expected = spec["transitions"][state][event]
+        actual = driver(step)
+        trace.append({"from": state, "event": event, "expected": expected, "observed": actual})
+        (folder / "trace.json").write_text(json.dumps(trace, indent=2) + "\n")
+        if actual != expected:
+            raise ValueError(f"{state} → {event} expected {expected}, observed {actual}")
+        state = actual
+    print(f"Verified {len(trace)} transitions ending in {state}")
+
+
+def browser(spec: Data, folder: Path) -> None:
+    url = urlsplit(str(spec["url"]))
+    if url.scheme != "http" or url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Use a local test server")
+    with importlib.import_module("playwright.sync_api").sync_playwright() as playwright:
+        chromium = playwright.chromium.launch()
+        page = chromium.new_page(viewport=spec.get("viewport", {"width": 1280, "height": 800}))
+        page.set_default_timeout(10000)
+        page.goto(spec["url"])
+
+        def action(step: Data) -> str:
+            if "fill" in step:
+                page.locator(step["fill"]).fill(step["value"])
+            if "click" in step:
+                page.locator(step["click"]).click()
+            if "wait" in step:
+                page.locator(step["wait"]).wait_for(state="visible")
+            return str(page.locator(spec["state"]).inner_text()).strip()
+
+        try:
+            replay(spec, folder, action)
+        finally:
+            page.screenshot(path=str(folder / "screen.png"), full_page=True)
+            chromium.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    args = parser.parse_args()
+    spec: Data = json.loads(args.model.read_text())
+    folder = Path(os.environ["CHECK_ARTIFACTS_DIR"])
+    folder.mkdir(parents=True, exist_ok=True)
+    if spec["driver"] == "browser":
+        browser(spec, folder)
+    else:
+        replay(spec, folder, lambda step: observe(spec, step))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Journey failed — {exc}")

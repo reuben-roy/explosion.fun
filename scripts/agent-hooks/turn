@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+
+MAX_BLOCKS = 3
+TAIL = 60
+
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False).stdout
+
+
+def fingerprint(root: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(git(root, "diff", "HEAD", "--no-ext-diff", "--binary"))
+    for name in git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+        if name:
+            try:
+                info = (root / name.decode()).stat()
+            except OSError:
+                continue
+            digest.update(name + f":{info.st_size}:{info.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def load(state: Path) -> dict[str, object]:
+    try:
+        data = json.loads(state.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return cast("dict[str, object]", data) if isinstance(data, dict) else {}
+
+
+def save(state: Path, data: dict[str, object]) -> None:
+    state.parent.mkdir(exist_ok=True)
+    (state.parent / ".gitignore").write_text("*\n")
+    state.write_text(json.dumps(data))
+
+
+def stop(root: Path, state: Path) -> int:
+    data = load(state)
+    if not data and not git(root, "status", "--porcelain").strip():
+        return 0
+    now = fingerprint(root)
+    blocks = data.get("blocks", 0)
+    if now in (data.get("fingerprint"), data.get("blocked_at")) or not isinstance(blocks, int) or blocks >= MAX_BLOCKS:
+        return 0
+    proc = subprocess.run([str(root / "scripts" / "check"), "commit"], cwd=root, capture_output=True, text=True, check=False)
+    if proc.returncode == 0:
+        save(state, {"fingerprint": fingerprint(root), "blocks": 0})
+        return 0
+    save(state, {"fingerprint": data.get("fingerprint"), "blocks": blocks + 1, "blocked_at": now})
+    tail = "\n".join((proc.stdout + proc.stderr).rstrip().splitlines()[-TAIL:])
+    print(f"{tail}\n\nscripts/check commit is red after your changes. Fix it before you finish.", file=sys.stderr)
+    return 2
+
+
+def main() -> int:
+    root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
+    if not (root / "scripts" / "check").is_file():
+        return 0
+    state = root / ".checks" / "turn.json"
+    sys.stdin.read()
+    if sys.argv[1:] == ["start"]:
+        save(state, {"fingerprint": fingerprint(root), "blocks": 0})
+        return 0
+    return stop(root, state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

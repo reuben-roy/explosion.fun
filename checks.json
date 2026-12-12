@@ -155,7 +155,7 @@
       "run": "npm run test",
       "rules": [
         {
-          "rule": "Unit and property tests verify Takeout parsing and scoring.",
+          "rule": "History imports keep visits ordered and credit only matching goal domains or keywords.",
           "layer": "test",
           "canary": {
             "path": "tests/__canary__.test.js",
@@ -188,7 +188,7 @@
       "timeout": 300,
       "rules": [
         {
-          "rule": "The static export serves core routes and the source CV.",
+          "rule": "The export serves core pages, matches the source CV and shows accurate project counts and links.",
           "layer": "verify",
           "canary": {
             "path": "tests/smoke/__canary__.sh",

@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import datetime
+import hashlib
 import html
 import http.server
 import json
@@ -22,6 +23,7 @@ import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, cast
 
@@ -167,7 +169,8 @@ def as_int(value: object) -> int:
 
 
 def canary_key(check: Check, rule: Rule) -> str:
-    return f"{check.id}: {rule.text}"
+    fingerprint = hashlib.sha256(repr((check, rule)).encode()).hexdigest()
+    return f"{check.id}: {rule.text} [{fingerprint}]"
 
 
 def git(root: Path, *args: str) -> str | None:
@@ -217,7 +220,7 @@ def parse_canary(value: object, where: str) -> Canary | None:
         raise RegistryError(f"{where}: 'canary' must be an object with path, content and optional expect")
     reject_unknown(raw, ("path", "content", "expect"), where + " canary")
     path = text_field(raw, "path", where + " canary")
-    if Path(path).is_absolute() or ".." in Path(path).parts:
+    if Path(path).is_absolute() or set(Path(path).parts) & {"..", ".git", ".checks"} or not Path(path).parts:
         raise RegistryError(f"{where}: canary path must stay inside the repository")
     content = raw.get("content")
     expect = raw.get("expect", "")
@@ -271,7 +274,7 @@ def parse_check(value: object, index: int) -> Check:
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
             raise RegistryError(f"{where}: artifact glob '{pattern}' must stay inside the repository")
     check_id = text_field(raw, "id", where)
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
+    if check_id in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
         raise RegistryError(f"{where}: 'id' must match [A-Za-z0-9._-]+")
     return Check(
         id=check_id,
@@ -298,8 +301,8 @@ def load_registry(root: Path) -> list[Check]:
         raise RegistryError(f"checks.json is not valid JSON: {exc}") from exc
     top = as_object(data)
     entries = top.get("checks") if top is not None and set(top) == {"checks"} else None
-    if not isinstance(entries, list):
-        raise RegistryError('checks.json must be {"checks": [...]}')
+    if not isinstance(entries, list) or not entries:
+        raise RegistryError('checks.json must contain at least one check in {"checks": [...]}')
     checks = [parse_check(raw, i) for i, raw in enumerate(cast("list[object]", entries))]
     seen: set[str] = set()
     for check in checks:
@@ -356,15 +359,6 @@ def resolve_base(root: Path) -> str:
         if base:
             return base
     return git(root, "rev-parse", "--verify", "HEAD") or EMPTY_TREE
-
-
-def ensure_hooks(root: Path) -> None:
-    if os.environ.get("CI") or not (root / ".githooks").is_dir():
-        return
-    current = git(root, "config", "--get", "core.hooksPath")
-    if current != ".githooks":
-        git(root, "config", "core.hooksPath", ".githooks")
-        print(f"git hooks now run from .githooks (core.hooksPath was {current or 'unset'})")
 
 
 def kill(proc: subprocess.Popen[bytes]) -> None:
@@ -603,10 +597,6 @@ def _prepare_artifacts_dir(art_dir: Path) -> None:
 def _cleanup_empty_artifacts_dir(art_dir: Path) -> None:
     if art_dir.exists() and not any(art_dir.rglob("*")):
         shutil.rmtree(art_dir)
-        art_parent = art_dir.parent
-        if art_parent.exists() and not any(art_parent.iterdir()):
-            with contextlib.suppress(OSError):
-                art_parent.rmdir()
 
 
 def _fallback_finding(check: Check, raw: str) -> Finding:
@@ -636,7 +626,8 @@ def _evaluate_check_with_raw(
     disabled_set = set(check.disabled_rules)
     findings = [dataclasses.replace(f, disabled=f.rule_id in disabled_set) for f in raw_findings]
     blocking = [f for f in findings if not f.disabled and SEVERITY_RANK[f.severity] <= SEVERITY_RANK[check.fail_on]]
-    trusted_structured = structured and (bool(findings) or rc == 0)
+    diagnostic = all(r.layer in ("lint", "security", "boundary", "format") for r in check.rules)
+    trusted_structured = structured and (rc == 0 or (diagnostic and rc == 1 and bool(findings)))
     if timed_out:
         status = "timeout"
     elif trusted_structured:
@@ -715,6 +706,22 @@ def run_all(
     return final
 
 
+@lru_cache(maxsize=1)
+def evidence_revision(root: Path) -> str:
+    digest = hashlib.sha256((git(root, "rev-parse", "HEAD") or "unborn").encode())
+    digest.update(current_platform().encode())
+    diff = subprocess.run(["git", "diff", "--no-ext-diff", "--binary", "HEAD"], cwd=root, capture_output=True, check=False)
+    digest.update(diff.stdout)
+    digest.update(Path(__file__).read_bytes())
+    digest.update((root / "checks.json").read_bytes())
+    for path in ("scripts/checks", ".githooks"):
+        for item in sorted((root / path).glob("*")):
+            if item.is_file():
+                digest.update(item.name.encode())
+                digest.update(item.read_bytes())
+    return digest.hexdigest()
+
+
 def load_canaries(root: Path) -> dict[str, CanaryRecord]:
     try:
         data = as_object(json.loads((root / ".checks" / "canary.json").read_text()))
@@ -724,7 +731,7 @@ def load_canaries(root: Path) -> dict[str, CanaryRecord]:
     for key, value in (data or {}).items():
         entry = as_object(value) or {}
         status, detail = entry.get("status"), entry.get("detail")
-        if isinstance(status, str) and isinstance(detail, str):
+        if entry.get("revision") == evidence_revision(root) and isinstance(status, str) and isinstance(detail, str):
             records[key] = CanaryRecord(status, detail)
     return records
 
@@ -1156,6 +1163,8 @@ def render_html(
         verdict, pill = f"Running checks ({report.checks - running_n}/{report.checks})", '<span class="pill run">running</span>'
     elif report.failed:
         verdict, pill = f"{report.failed} of {report.checks} checks failed", '<span class="pill fail">red</span>'
+    elif not report.checks or disabled_n or any(r.status == "skip" for r in res_list) or any(not r.enabled for r in report.rows):
+        verdict, pill = "Incomplete verification", '<span class="pill warn">unverified</span>'
     else:
         verdict, pill = f"All {report.checks} checks passed", '<span class="pill pass">green</span>'
     if not res_list and report.failed:
@@ -1216,6 +1225,8 @@ def step_summary(report: Report) -> str:
 
 def checks_dir(root: Path) -> Path:
     out = root / ".checks"
+    if out.is_symlink() or (out / ".gitignore").is_symlink() or (out / "artifacts").is_symlink():
+        raise RegistryError("report paths must not be symbolic links")
     out.mkdir(exist_ok=True)
     (out / ".gitignore").write_text("*\n")
     return out
@@ -1268,18 +1279,19 @@ def run_canaries(checks: list[Check], root: Path, env: dict[str, str]) -> int:
             records[canary_key(check, rule)] = record
             broken += record.status != "proven"
             print(f"  {'✓' if record.status == 'proven' else '✗'} {label}\n      {record.detail}", flush=True)
-    payload = {key: dataclasses.asdict(record) for key, record in records.items()}
+    payload = {key: {**dataclasses.asdict(record), "revision": evidence_revision(root)} for key, record in records.items()}
     atomic_write(checks_dir(root) / "canary.json", json.dumps(payload, indent=2) + "\n")
     return broken
 
 
 def prove_canary(check: Check, canary: Canary, root: Path, env: dict[str, str]) -> CanaryRecord:
     target = root / canary.path
-    if target.exists():
+    if target.is_symlink() or any(p.is_symlink() for p in target.parents if root in p.parents) or target.exists():
         return CanaryRecord("broken", f"{canary.path} already exists; pick an unused canary path")
     created = [p for p in reversed(target.parents) if not p.exists() and root in p.parents]
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(canary.content)
+    with target.open("x") as planted:
+        planted.write(canary.content)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             red_result, raw_red = _evaluate_check_with_raw(check, root, env, artifacts_dir=Path(tmp) / "red")
@@ -1288,6 +1300,8 @@ def prove_canary(check: Check, canary: Canary, root: Path, env: dict[str, str]) 
             for directory in reversed(created):
                 with contextlib.suppress(OSError):
                     directory.rmdir()
+        if red_result.status == "timeout":
+            return CanaryRecord("broken", "timed out instead of detecting the violation")
         if not is_red(red_result.status):
             return CanaryRecord("broken", f"stayed green with {canary.path} planted")
         if canary.expect and canary.expect not in red_result.output and canary.expect not in raw_red:
@@ -1418,6 +1432,7 @@ def serve_ui(root: Path, args: argparse.Namespace, env: dict[str, str], port: in
                 started.set()
             return
         try:
+            evidence_revision.cache_clear()
             checks = load_registry(root)
             runnable, skipped, disabled = select(checks, args)
             start = time.monotonic()
@@ -1533,17 +1548,31 @@ def main(argv: list[str]) -> int:
         checks = load_registry(root)
         runnable, skipped, disabled = select(checks, args)
     except RegistryError as exc:
+        folder = checks_dir(root)
+        atomic_write(folder / "report.json", json.dumps({"running": False, "checks": 0, "failed": 1, "results": [],
+                                                         "error": str(exc)}))
+        atomic_write(folder / "report.html", "<!doctype html><h1>Unverified</h1><p>" + html.escape(str(exc)) + "</p>")
         print(f"checks.json: {exc}", file=sys.stderr)
         return 2
     if args.list:
         print_rules(checks)
         return 0
-    ensure_hooks(root)
     env = dict(os.environ)
     env.update(CHECK_TIER=args.tier, CHECK_BASE=resolve_base(root), CHECK_STAGED="1" if args.staged else "")
     if args.ui:
         return serve_ui(root, args, env, args.port)
+    return run_selected(root, args, env, (runnable, skipped, disabled))
+
+
+def run_selected(
+    root: Path, args: argparse.Namespace, env: dict[str, str], groups: tuple[list[Check], list[Check], list[Check]],
+) -> int:
+    runnable, skipped, disabled = groups
+    incomplete = not runnable or bool(disabled) or any(not r.enabled for c in runnable for r in c.rules)
     if args.canary:
+        if incomplete or not any(r.canary for c in runnable for r in c.rules):
+            print("Unverified. No active canaries or required checks are disabled.", file=sys.stderr)
+            return 2
         print(f"canaries for {sum(len(c.rules) for c in runnable)} rules")
         return 1 if run_canaries(runnable, root, env) else 0
     if args.fix:
@@ -1569,6 +1598,9 @@ def main(argv: list[str]) -> int:
     passed = sum(r.status == "pass" for r in results)
     summary = f"{passed} passed, {report.failed} failed, {len(skipped)} skipped in {report.seconds}s"
     print(f"\n{summary}. Report: .checks/report.html")
+    if not report.failed and (not runnable or (args.tier == "ci" and incomplete)):
+        print("Unverified. No checks ran or required checks are disabled.", file=sys.stderr)
+        return 2
     return 1 if report.failed else 0
 
 

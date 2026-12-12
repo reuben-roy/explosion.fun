@@ -1,0 +1,64 @@
+{
+  "auto_mutations": [],
+  "discovery": [
+    {
+      "check": "test",
+      "run": [
+        "node_modules/.bin/vitest",
+        "list"
+      ],
+      "pattern": "^(.+ > .+)$"
+    }
+  ],
+  "protect": [
+    ".cursor/skills/verify-explosion/*",
+    "tests/smoke/*",
+    "scripts/sync-cv.mjs",
+    "jsconfig.json",
+    "eslint-suppressions.json",
+    ".nvmrc",
+    ".github/dependabot.yml"
+  ],
+  "review": [
+    "package.json",
+    "package-lock.json",
+    "next.config.*",
+    "supabase/*",
+    "src/config/*"
+  ],
+  "tests": [],
+  "coverage": {},
+  "mutations": [
+    {
+      "name": "Reject unrelated sites that contain a goal domain",
+      "path": "src/utils/takeoutParser.js",
+      "before": "domain === d || domain.endsWith(`.${d}`)",
+      "after": "domain.includes(d)",
+      "check": "test",
+      "expect": "expected [ true, true, true, true ] to deeply equal [ true, true, false, false ]"
+    },
+    {
+      "name": "Count featured projects too",
+      "path": "src/app/projects/page.js",
+      "before": "FEATURED.length + PROJECTS.length",
+      "after": "PROJECTS.length",
+      "check": "verify-smoke",
+      "expect": "Project count mismatch."
+    }
+  ],
+  "journeys": [
+    {
+      "name": "Visitors see the right project count and can distinguish demos from repositories.",
+      "check": "verify-smoke",
+      "evidence": "projects.txt"
+    },
+    {
+      "name": "The downloadable CV matches the source byte for byte.",
+      "check": "verify-smoke",
+      "evidence": "cv.txt"
+    }
+  ],
+  "exceptions": {
+    "secrets": "The scanner checks staged changes and commit history, not untracked probes."
+  }
+}
