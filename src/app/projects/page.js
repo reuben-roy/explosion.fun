@@ -184,9 +184,9 @@ export default function ProjectsPage() {
         description="Small, sharp software and data toys. Some have a business case. Most have a question they were built to answer."
         meta={
           <>
-            <span className="ef-tag">16 projects</span>
+            <span className="ef-tag">{FEATURED.length + PROJECTS.length} projects</span>
             <span className="ef-tag">Agents · data · native apps</span>
-            <span className="ef-tag">All source on GitHub</span>
+            <span className="ef-tag">Live sites and repositories</span>
           </>
         }
         actions={
@@ -241,6 +241,9 @@ export default function ProjectsPage() {
 
           <div className={`${styles.projectGrid} ef-mt-4`}>
             {PROJECTS.map((project, index) => {
+              const action = !project.external
+                ? 'Open project'
+                : new URL(project.href).hostname === 'github.com' ? 'View repository ↗' : 'Visit site ↗';
               const inner = (
                 <>
                   <div className={styles.projectTop}>
@@ -250,8 +253,7 @@ export default function ProjectsPage() {
                   <h3 className="ef-h3">{project.title}</h3>
                   <p className="ef-card__body">{project.description}</p>
                   <span className={styles.projectLink}>
-                    {project.external ? 'View repository' : 'Open project'}
-                    {project.external ? ' ↗' : ''}
+                    {action}
                   </span>
                 </>
               );

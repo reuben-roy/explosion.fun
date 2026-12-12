@@ -1,0 +1,64 @@
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}"
+          curl -sSfL -o "$tmp/gitleaks_${VERSION}_linux_x64.tar.gz" "$base/gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$tmp/gitleaks_${VERSION}_checksums.txt" "$base/gitleaks_${VERSION}_checksums.txt"
+          (cd "$tmp" && sha256sum --check --ignore-missing "gitleaks_${VERSION}_checksums.txt")
+          sudo tar -xzf "$tmp/gitleaks_${VERSION}_linux_x64.tar.gz" -C /usr/local/bin gitleaks
+      - name: Verify approved protections, tests and canaries
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          REVIEWED: ${{ vars.AGENT_READY_REVIEWED_SHA }}
+        run: |
+          set -eu
+          if [ -z "$BASE" ]; then BASE=$(git rev-parse HEAD^); fi
+          git cat-file -e "$BASE^{commit}"
+          if git cat-file -e "$BASE:scripts/gate" 2>/dev/null; then
+            git show "$BASE:scripts/gate" > "$RUNNER_TEMP/approved-gate"
+            python3 -I "$RUNNER_TEMP/approved-gate" --base "$BASE" --reviewed-sha "$REVIEWED"
+          else
+            echo "::warning::Initial setup requires separate owner review."
+            CHECK_BASE="$BASE" python3 -I scripts/gate --setup
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: check-report
+          path: .checks/
+          include-hidden-files: true

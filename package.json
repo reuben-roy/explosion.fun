@@ -6,9 +6,10 @@
     "dev": "next dev --turbopack",
     "build": "node scripts/sync-cv.mjs && next build",
     "start": "next start",
-    "lint": "next lint",
+    "lint": "./scripts/check --only eslint",
     "youtube:data": "node scripts/process-youtube-data.js",
-    "cv:sync": "node scripts/sync-cv.mjs"
+    "cv:sync": "node scripts/sync-cv.mjs",
+    "test": "vitest run"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.100.1",
@@ -23,9 +24,19 @@
     "topojson-client": "^3.1.0"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3",
-    "eslint": "^9",
+    "@eslint/eslintrc": "3.3.5",
+    "@eslint/js": "9.39.5",
+    "@types/d3": "7.4.3",
+    "@types/node": "20.19.43",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/three": "0.179.0",
+    "@types/topojson-client": "3.1.5",
+    "eslint": "9.39.5",
     "eslint-config-next": "15.3.6",
-    "typescript": "^5.9.3"
+    "fast-check": "4.11.0",
+    "knip": "5.88.1",
+    "typescript": "5.8.3",
+    "vitest": "3.2.7"
   }
 }

@@ -1,0 +1,16 @@
+{
+  "package.json: firebase": {"diagnostic": {"count": 1}},
+  "src/components/BlogList.js": {"diagnostic": {"count": 1}},
+  "src/components/DropdownMenu.js": {"diagnostic": {"count": 1}},
+  "src/components/ProjectsDropdown.js": {"diagnostic": {"count": 1}},
+  "src/components/site/Icons.js: XIcon, MailIcon, DownloadIcon, ExternalIcon": {"diagnostic": {"count": 1}},
+  "src/components/site/Marquee.js": {"diagnostic": {"count": 1}},
+  "src/components/site/PixelMark.js: PALETTE": {"diagnostic": {"count": 1}},
+  "src/config/graphql.js: ANIME_POST_QUERY, MOVIE_POST_QUERY, TV_SERIES_POST_QUERY, BOOK_FICTION_POST_QUERY, BOOK_NON_FICTION_POST_QUERY": {"diagnostic": {"count": 1}},
+  "src/config/supabase.js: supabase": {"diagnostic": {"count": 1}},
+  "src/lib/wordpress.js: fetchGraphQL": {"diagnostic": {"count": 1}},
+  "src/utils/greatnessScore.js: calcSelfActualizationRatio, calcDeepWorkDensity, calcDriftFriction, calcCompositeScore": {"diagnostic": {"count": 1}},
+  "src/utils/migrationDataParser.js: interpolatePosition, formatDateTime": {"diagnostic": {"count": 1}},
+  "src/utils/plainText.js: decodeEntities": {"diagnostic": {"count": 1}},
+  "src/utils/takeoutParser.js: parseChromeHistory, parseMyActivity, detectFormat": {"diagnostic": {"count": 1}}
+}

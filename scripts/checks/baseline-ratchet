@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+
+CONFIG_FILES = (".checks-baselines.json", ".checks-baselines.canary.json")
+STANDARD_BASELINES = (
+    "eslint-suppressions.json",
+    ".swiftlint.baseline",
+    "baseline.json",
+    ".basedpyright/baseline.json",
+    "pyrightbaseline.json",
+)
+
+
+def git_bytes(*args: str) -> tuple[int, str]:
+    proc = subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True, text=True, check=False)
+    return proc.returncode, proc.stdout
+
+
+def matches_glob(value: str, pattern: str) -> bool:
+    if "**" not in pattern:
+        return fnmatch.fnmatch(value, pattern)
+    parts = ["\\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("\\Z")
+    return re.match("".join(parts), value) is not None
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _count_eslint(obj: dict[str, object]) -> int | None:
+    total = 0
+    saw_entry = False
+    for file_val in obj.values():
+        if not isinstance(file_val, dict):
+            return None
+        for rule_val in cast("dict[str, object]", file_val).values():
+            if not isinstance(rule_val, dict):
+                return None
+            count_val = cast("dict[str, object]", rule_val).get("count")
+            if not _is_int(count_val) or cast("int", count_val) < 0:
+                return None
+            saw_entry = True
+            total += cast("int", count_val)
+    return total if saw_entry else 0
+
+
+def count_baseline(path_str: str, raw_text: str) -> int | None:
+    try:
+        data = cast("object", json.loads(raw_text))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, list):
+        return len(cast("list[object]", data))
+    if not isinstance(data, dict):
+        return None
+    obj = cast("dict[str, object]", data)
+    files_raw = obj.get("files")
+    if isinstance(files_raw, dict):
+        files_obj = cast("dict[str, object]", files_raw)
+        return sum(len(cast("list[object]", v)) for v in files_obj.values() if isinstance(v, list))
+    if Path(path_str).name == "eslint-suppressions.json" or obj:
+        return _count_eslint(obj)
+    return 0
+
+
+def read_current(path_str: str, staged: bool) -> str | None:
+    if staged:
+        rc, out = git_bytes("show", ":" + path_str)
+        if rc == 0:
+            return out
+    path = Path(path_str)
+    if path.is_file():
+        return path.read_text(encoding="utf-8", errors="replace")
+    return None
+
+
+def read_base(path_str: str, base_ref: str) -> str | None:
+    rc, out = git_bytes("show", f"{base_ref}:{path_str}")
+    return out if rc == 0 else None
+
+
+def load_entries() -> tuple[list[dict[str, object]], bool]:
+    entries: list[dict[str, object]] = []
+    has_config = False
+    for cfg_name in CONFIG_FILES:
+        cfg_path = Path(cfg_name)
+        if not cfg_path.is_file():
+            continue
+        has_config = True
+        data = cast("object", json.loads(cfg_path.read_text(encoding="utf-8")))
+        if isinstance(data, dict):
+            raw_list = cast("dict[str, object]", data).get("baselines")
+            if isinstance(raw_list, list):
+                for item in cast("list[object]", raw_list):
+                    if isinstance(item, dict):
+                        entries.append(cast("dict[str, object]", item))
+    return entries, has_config
+
+
+def check_path_entry(entry: dict[str, object], staged: bool, base_ref: str, failures: list[str]) -> None:
+    path_str = str(entry["path"])
+    label = str(entry.get("name") or path_str)
+    raw_cur = read_current(path_str, staged)
+    current = count_baseline(path_str, raw_cur) if raw_cur is not None else 0
+    if current is None:
+        failures.append(f"{label}: cannot parse current baseline")
+        return
+    max_raw = entry.get("max")
+    if _is_int(max_raw):
+        max_val = cast("int", max_raw)
+        if current > max_val:
+            failures.append(f"{label}: count {current} exceeded max {max_val}")
+        elif current < max_val:
+            print(f"{label}: {current}/{max_val} (ratchet can tighten by {max_val - current})")
+        return
+    raw_base = read_base(path_str, base_ref)
+    if raw_base is None and raw_cur is not None and entry.get("initial_sha256"):
+        if read_base(".checks-baselines.json", base_ref) is None:
+            if hashlib.sha256(raw_cur.encode()).hexdigest() != entry["initial_sha256"]:
+                failures.append(f"{label}: restore the original diagnostic file for initial setup")
+            return
+    base = count_baseline(path_str, raw_base) if raw_base is not None else 0
+    if base is None:
+        failures.append(f"{label}: cannot parse trusted baseline")
+        return
+    if current > base:
+        failures.append(f"{path_str}: baseline grew from {base} to {current} (+{current - base})")
+    elif current < base:
+        print(f"{path_str}: baseline shrank from {base} to {current} (-{base - current})")
+
+
+def check_glob_entry(entry: dict[str, object], repo_files: list[str], staged: bool, failures: list[str]) -> None:
+    name = str(entry.get("name") or entry.get("glob") or "baseline")
+    glob_pat = str(entry.get("glob", ""))
+    regex = re.compile(str(entry.get("pattern", "")), re.MULTILINE)
+    max_raw = entry.get("max")
+    max_val = cast("int", max_raw) if _is_int(max_raw) else 0
+    count = 0
+    for rel in repo_files:
+        if not matches_glob(rel, glob_pat):
+            continue
+        text = read_current(rel, staged)
+        if text is not None:
+            count += len(regex.findall(text))
+    if count > max_val:
+        failures.append(f"{name}: count {count} exceeded max {max_val}")
+    elif count < max_val:
+        print(f"{name}: {count}/{max_val} (ratchet can tighten by {max_val - count})")
+
+
+def main() -> int:
+    entries, has_config = load_entries()
+    existing_std = [p for p in STANDARD_BASELINES if Path(p).is_file()]
+    if not has_config and not existing_std:
+        return 0
+    staged = os.environ.get("CHECK_STAGED") == "1"
+    base_ref = "HEAD" if staged else (os.environ.get("CHECK_BASE") or "HEAD")
+    _, out = git_bytes("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    repo_files = [item for item in out.split("\0") if item]
+    failures: list[str] = []
+    configured_paths: set[str] = set()
+    for entry in entries:
+        if "path" in entry:
+            configured_paths.add(str(entry["path"]))
+            check_path_entry(entry, staged, base_ref, failures)
+        elif "glob" in entry and "pattern" in entry:
+            check_glob_entry(entry, repo_files, staged, failures)
+    for std_path in existing_std:
+        if std_path not in configured_paths:
+            check_path_entry({"path": std_path}, staged, base_ref, failures)
+    if failures:
+        print("\n".join(failures))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

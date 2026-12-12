@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "./scripts/agent-hooks/adapter cursor guard"
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "./scripts/agent-hooks/adapter cursor start"
+      }
+    ],
+    "stop": [
+      {
+        "command": "./scripts/agent-hooks/adapter cursor stop"
+      }
+    ]
+  },
+  "version": 1
+}
