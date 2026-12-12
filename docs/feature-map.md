@@ -6,7 +6,7 @@ Run `scripts/check ci --only verify-smoke` to build the site and serve the actua
 | --- | --- | --- |
 | Home navigation | `/` | Homepage title and links to blog, projects, and CV |
 | CV | `/cv/`, `/cv.md` | Rendered title and Person schema, raw Markdown matches source byte for byte |
-| Project directory | `/projects/`, `/projects/auto-apply/` | Auto-Apply link and page served successfully |
+| Project directory | `/projects/`, `/projects/auto-apply/` | Count matches cards, external labels match destinations, Auto-Apply page served |
 | Blog | `/blog/`, `/blog/post/smoke-review/` | Fixture review listed and detail body served |
 | Side-Track | `/side-track/` | Landing page served successfully |
 

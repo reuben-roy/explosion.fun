@@ -22,6 +22,7 @@ Preconditions:
 - Instance launched from the current `out/` and `control-explosion doctor` reports OK.
 
 - **Open the hub.** Fetch the index. Run `control-explosion check /projects/ '<title>Projects | Explosion.fun' auto-apply`. HTTP 200 with the title and at least one project link.
+- **Check the directory.** Run `control-explosion snapshot /projects/ --out "$PWD/.checks/projects"` and `python3 tests/smoke/projects.py .checks/projects.body.html`. The badge must count featured and regular cards. Links to demos and repositories must describe their destination.
 - **Open a deep dive.** Fetch the Auto-Apply page. Run `control-explosion check /projects/auto-apply/ '<title>Auto-Apply — Autonomous Job-Application Agent'`. HTTP 200 and the title pattern is found.
 - **Prove a dashboard's data.** Fetch a data artifact a dashboard reads. Run `control-explosion check /projects/time-management/ '<title>Time Management'`
   and then confirm its JSON exists: `control-explosion check /data/time-management/activities_data.json 'Time Entry'`

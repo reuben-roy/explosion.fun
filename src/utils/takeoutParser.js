@@ -125,7 +125,7 @@ export function categorizeEntries(entries, goals) {
     const title = entry.title.toLowerCase();
 
     for (const matcher of goalMatchers) {
-      const domainMatch = matcher.domains.some(d => domain.includes(d));
+      const domainMatch = matcher.domains.some(d => domain === d || domain.endsWith(`.${d}`));
       const keywordMatch = matcher.keywords.some(k =>
         title.includes(k) || domain.includes(k)
       );
