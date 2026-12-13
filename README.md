@@ -162,7 +162,8 @@ flowchart TB
 | Tool | Role |
 |------|------|
 | **Turbopack** | `next dev --turbopack` |
-| **ESLint 9** + `eslint-config-next` | Linting |
+| **ESLint 9** + `eslint-config-next` | Linting via `npm run lint` |
+| **Vitest** | Test suite via `npm test` |
 | **GitHub Actions** | Claude Code on `@claude` mentions; automated PR review |
 | **Vercel** | Analytics, Speed Insights, static hosting |
 
@@ -518,6 +519,13 @@ npm run dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
+
+### Tests & linting
+
+```bash
+npm test      # Run the Vitest suite
+npm run lint  # Run ESLint via scripts/check
+```
 
 ### Production build (static export)
 
