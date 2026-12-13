@@ -1,0 +1,9 @@
+scripts/check linguist-vendored
+scripts/checks/actionlint linguist-vendored
+scripts/checks/baseline-ratchet linguist-vendored
+scripts/checks/boundary linguist-vendored
+scripts/checks/no-new-comments linguist-vendored
+scripts/checks/no-unsolicited-markdown linguist-vendored
+scripts/checks/secrets linguist-vendored
+scripts/checks/shellcheck linguist-vendored
+.claude/hooks/* linguist-vendored

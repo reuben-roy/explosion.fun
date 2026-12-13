@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+COMMANDS = {
+    "tsc": ["node_modules/.bin/tsc", "-p", "tsconfig.checks.json", "--pretty", "false"],
+    "knip": [
+        "node_modules/.bin/knip", "--tsConfig", "tsconfig.checks.json",
+        "--reporter", "compact", "--no-config-hints",
+    ],
+    "ruff": [
+        "uvx", "--quiet", "--from", "ruff==0.14.14", "ruff", "check",
+        "--output-format", "json", "--select", "E4,E7,E9,F,I,B",
+        "scripts/generate-cv-pdf.py", "scripts/time-management",
+    ],
+}
+
+
+def fingerprints(tool, output):
+    if tool == "tsc":
+        return [
+            f"{path} {code}"
+            for path, code in re.findall(r"^(.*?)\(\d+,\d+\): error (TS\d+):", output, re.M)
+        ]
+    if tool == "ruff":
+        return [
+            f"{Path(issue['filename']).relative_to(Path.cwd())} {issue['code']}"
+            for issue in json.loads(output)
+        ]
+    return [line for line in output.splitlines() if line and not re.search(r" \(\d+\)$", line)]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tool", choices=COMMANDS)
+    parser.add_argument("--update", action="store_true")
+    args = parser.parse_args()
+    result = subprocess.run(COMMANDS[args.tool], capture_output=True, text=True)
+    if result.returncode == 0:
+        issues = Counter()
+    elif result.returncode in (1, 2):
+        issues = Counter(fingerprints(args.tool, result.stdout))
+        if not issues or result.stderr:
+            sys.stderr.write(result.stdout + result.stderr)
+            return 1
+    else:
+        sys.stderr.write(result.stdout + result.stderr)
+        return 1
+
+    path = Path(f".checks-debt/{args.tool}.json")
+    if args.update:
+        path.parent.mkdir(exist_ok=True)
+        data = {key: {"diagnostic": {"count": count}} for key, count in sorted(issues.items())}
+        path.write_text(json.dumps(data, indent=2) + "\n")
+        return 0
+
+    baseline = Counter({key: entry["diagnostic"]["count"] for key, entry in json.loads(path.read_text()).items()})
+    new_issues = issues - baseline
+    if new_issues:
+        print(result.stdout)
+        print("New diagnostics:")
+        for key, count in sorted(new_issues.items()):
+            print(f"  {key} (+{count})")
+        return 1
+    print(f"{args.tool}: {sum(issues.values())} existing diagnostics, {sum((baseline - issues).values())} resolved")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

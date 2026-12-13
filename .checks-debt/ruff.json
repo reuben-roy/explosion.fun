@@ -1,0 +1,16 @@
+{
+  "scripts/generate-cv-pdf.py E701": {"diagnostic": {"count": 3}},
+  "scripts/generate-cv-pdf.py E702": {"diagnostic": {"count": 2}},
+  "scripts/generate-cv-pdf.py F401": {"diagnostic": {"count": 2}},
+  "scripts/generate-cv-pdf.py I001": {"diagnostic": {"count": 1}},
+  "scripts/time-management/analyze_time_usage.py B007": {"diagnostic": {"count": 1}},
+  "scripts/time-management/analyze_time_usage.py F401": {"diagnostic": {"count": 3}},
+  "scripts/time-management/analyze_time_usage.py F841": {"diagnostic": {"count": 6}},
+  "scripts/time-management/analyze_time_usage.py I001": {"diagnostic": {"count": 1}},
+  "scripts/time-management/check_dates.py I001": {"diagnostic": {"count": 1}},
+  "scripts/time-management/explore_data.py I001": {"diagnostic": {"count": 1}},
+  "scripts/time-management/generate_detailed_analysis.py F401": {"diagnostic": {"count": 2}},
+  "scripts/time-management/generate_detailed_analysis.py F841": {"diagnostic": {"count": 1}},
+  "scripts/time-management/generate_detailed_analysis.py I001": {"diagnostic": {"count": 1}},
+  "scripts/time-management/inspect_excel.py I001": {"diagnostic": {"count": 1}}
+}

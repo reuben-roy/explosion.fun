@@ -1,0 +1,21 @@
+{
+  "extends": "./jsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "jsx": "preserve",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/**/*.js",
+    "scripts/*.mjs",
+    "tests/**/*.js",
+    "tests/**/*.ts",
+    "src/**/*.d.ts"
+  ]
+}
