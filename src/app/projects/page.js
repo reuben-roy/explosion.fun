@@ -8,19 +8,19 @@ import styles from './projects.module.css';
 export const metadata = {
   title: 'Projects',
   description:
-    'Reuben Roy’s project index: agentic AI, data visualisations, native apps, and open-source experiments.',
+    'Explore Formmatic, Agent Ready, Job Applicator and more projects by Reuben Roy.',
   alternates: { canonical: '/projects' },
 };
 
 const FEATURED = [
   {
-    title: 'Auto-Apply',
-    tag: 'Agentic AI',
+    title: 'Formmatic',
+    tag: 'Browser automation',
     scene: 'lab',
-    href: '/projects/auto-apply',
+    href: 'https://github.com/reuben-roy/formmatic',
     description:
-      'A local-first agent that applies to jobs overnight — and knows when not to. Schema-first forms, trust-ordered answers, a confidence gate, and verified submissions.',
-    meta: '~21,700 lines · 724 tests · 4 ATS platforms',
+      'Formmatic fills browser forms from local records and verified answers. The agent handles the questions that remain. In one synthetic benchmark, Qwen 4 passed 17 of 18 forms alone and all 18 with Formmatic.',
+    meta: 'View repository ↗',
   },
   {
     title: 'Greatness',
@@ -44,18 +44,72 @@ const FEATURED = [
 
 const PROJECTS = [
   {
-    title: 'Auto-Explosion',
+    title: 'Agent Ready',
     description:
-      'A personal portfolio and interactive tools hub for data-driven storytelling, with D3 and Three.js visualisations.',
-    href: 'https://auto.explosion.fun',
+      'Set up repeatable repository checks, then introduce a deliberate mistake to see whether the checks catch it.',
+    href: 'https://agent-ready.explosion.fun/',
+    tag: 'Developer tools',
+    external: true,
+  },
+  {
+    title: 'Job Applicator',
+    description:
+      'A Mac app for Greenhouse and Ashby applications. Read how I measured model calls and fixed stalled batches.',
+    href: '/blog/post/making-job-applicator-faster',
+    tag: 'macOS',
+  },
+  {
+    title: 'Job market skills dashboard',
+    description:
+      'Explore which skills appear in collected job postings and compare them with a résumé in your browser.',
+    href: 'https://statistics.jobs.explosion.fun/',
+    tag: 'Data',
+    external: true,
+  },
+  {
+    title: 'SF Fight Club',
+    description:
+      'Startup ideas compete in a replayable tournament. Follow the bracket and bet with play money.',
+    href: 'https://github.com/reuben-roy/SF-Fight-Club',
+    tag: 'Game demo',
+    external: true,
+  },
+  {
+    title: 'Hired Gun',
+    description:
+      'A dashboard for setting up a remote support task that someone else can start with a one-use code.',
+    href: 'https://github.com/reuben-roy/hive-mind',
+    tag: 'Remote support',
+    external: true,
+  },
+  {
+    title: 'Play the portfolio',
+    description:
+      'Walk through a pixel-art gallery of selected projects or jump straight to the work list.',
+    href: 'https://reuben-roy.explosion.fun/',
     tag: 'Interactive site',
     external: true,
   },
   {
-    title: 'blistering-barnacles',
+    title: 'Auto-Apply',
+    description:
+      'An earlier job application agent that uses confidence scores to decide when to hand a form back for review.',
+    href: '/projects/auto-apply',
+    tag: 'Case study',
+  },
+  {
+    title: 'Auto-Explosion',
+    description:
+      'A personal portfolio and interactive tools hub for data-driven storytelling, with D3 and Three.js visualisations.',
+    href: 'https://github.com/reuben-roy/Auto-Explosion',
+    tag: 'Interactive site',
+    external: true,
+  },
+  {
+    title: 'Lofty',
     description:
       'A real-estate CRM demo with hybrid AI onboarding, FullCalendar scheduling, and a full Learning Hub.',
-    href: 'https://lofty.explosion.fun/',
+    href: 'https://github.com/reuben-roy/blistering-barnacles',
     tag: 'AI CRM',
     external: true,
   },
@@ -96,30 +150,6 @@ const PROJECTS = [
     external: true,
   },
   {
-    title: 'Kali',
-    description:
-      'Landing page and waitlist for Kali — a fitness platform that treats physical progression like version control.',
-    href: 'https://github.com/reuben-roy/kali',
-    tag: 'Web',
-    external: true,
-  },
-  {
-    title: 'Kali Platform',
-    description:
-      'The mobile engine for Kali: a React Native fitness app with muscle-specific fatigue tracking and local-first data.',
-    href: 'https://github.com/reuben-roy/Kali-Platform',
-    tag: 'React Native',
-    external: true,
-  },
-  {
-    title: 'Ranker',
-    description:
-      'A career exploration app that maps skills, interests, and traits against a hierarchical job database to surface best-fit roles.',
-    href: 'https://github.com/reuben-roy/ranker',
-    tag: 'App',
-    external: true,
-  },
-  {
     title: 'Window',
     description:
       'An Android app that watches your screen, scrapes visible UI text, and runs on-device Gemini Nano to summarise digital activity.',
@@ -136,19 +166,11 @@ const PROJECTS = [
     external: true,
   },
   {
-    title: 'Switch Market',
+    title: 'Switch-Market',
     description:
       'A vanilla-JS shopping demo with D3 visualisations, real-time search, and CSV sales data, hosted on Firebase.',
-    href: 'https://github.com/reuben-roy/switch-market',
+    href: 'https://github.com/reuben-roy/Switch-Market',
     tag: 'Web',
-    external: true,
-  },
-  {
-    title: 'Job Answer App',
-    description:
-      'A single-page tool that uses OpenRouter to generate tailored job-application answers from a resume and writing rules.',
-    href: 'https://github.com/reuben-roy/job-answer-app',
-    tag: 'Tool',
     external: true,
   },
   {

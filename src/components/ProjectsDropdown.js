@@ -39,11 +39,11 @@ export default function ProjectsDropdown({ onClose }) {
             {isOpen && (
                 <div className={styles.menu}>
                     <Link
-                        href="/projects/auto-apply"
+                        href="https://github.com/reuben-roy/formmatic"
                         className={styles.menuItem}
                         onClick={handleLinkClick}
                     >
-                        Auto-Apply
+                        Formmatic
                     </Link>
                     <Link
                         href="/projects/greatness"

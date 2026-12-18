@@ -8,9 +8,9 @@ export const PRIMARY_NAV = [
 
 export const MEGA_PROJECTS = [
   {
-    title: 'Auto-Apply',
-    href: '/projects/auto-apply',
-    description: 'An agent that applies to jobs unattended, with a confidence gate instead of blind trust.',
+    title: 'Formmatic',
+    href: 'https://github.com/reuben-roy/formmatic',
+    description: 'Formmatic fills browser forms from local records and verified answers. The agent handles the questions that remain.',
     tag: 'Agent',
   },
   {
@@ -72,7 +72,7 @@ export const FOOTER_COLUMNS = [
   {
     title: 'Projects',
     links: [
-      { label: 'Auto-Apply', href: '/projects/auto-apply' },
+      { label: 'Formmatic', href: 'https://github.com/reuben-roy/formmatic' },
       { label: 'Greatness', href: '/projects/greatness' },
       { label: 'YouTube Scholar', href: '/projects/youtube-scholar' },
       { label: 'Time Management', href: '/projects/time-management' },
