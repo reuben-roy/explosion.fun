@@ -1,119 +1,132 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { duel } from './duel';
 import styles from './FencingScene.module.css';
 
-const SPRITE = {
-  k: '#101013',
-  w: '#fbfbf8',
-  o: '#fa500f',
-  g: '#9a9aa4',
+const ink = '#101013';
+const paper = '#fbfbf8';
+
+const guard = duel[0].left;
+const timing = {
+  dur: '5s',
+  repeatCount: 'indefinite',
+  keyTimes: duel.map(({ at }) => at / 100).join(';'),
 };
 
-// The original 14 x 15 en-garde fencer, facing right. The foil is drawn
-// separately so it can parry independently while the body lunges.
-const FENCER_ROWS = [
-  '......kkkk....',
-  '.....kwwwwk...',
-  '.....kwggwk...',
-  '.....kwwwwk...',
-  '......kwwk....',
-  '.....kwwwwk...',
-  '....kwwwwwwk..',
-  '...kwwwwwwwwk.',
-  '..kwwkwwwwwwok',
-  '..kk.kwwwwwwk.',
-  '......kwwk....',
-  '.....kwwk.....',
-  '....kwwk..kwk.',
-  '...kwwk....kwk',
-  '..kkk......kkk',
-];
-
-function Sprite({ mirrored = false }) {
-  const transform = mirrored
-    ? 'translate(224 30) scale(-4 4)'
-    : 'translate(16 30) scale(4)';
-
+function Fencer({ right = false, moving = false }) {
+  const poses = duel.map((frame) => (right ? frame.right : frame.left));
+  const body = poses.map((p) => p.body).join(';');
+  const accent = right ? '#45ebd1' : '#ff722d';
   return (
-    <g transform={transform} shapeRendering="crispEdges">
-      {FENCER_ROWS.flatMap((row, y) =>
-        row.split('').map((cell, x) => {
-          if (cell === '.') return null;
-          return (
-            <rect
-              key={`${x}-${y}`}
-              x={x}
-              y={y}
-              width="1"
-              height="1"
-              fill={SPRITE[cell] || SPRITE.k}
+    <g
+      transform={right ? 'translate(240 0) scale(-1 1)' : undefined}
+      stroke={ink}
+      strokeLinejoin="round"
+    >
+      <g fill="none" strokeLinecap="round">
+        {[ink, paper].map((stroke) => (
+          <path key={stroke} d={guard.body} stroke={stroke} strokeWidth={stroke === ink ? 7 : 3}>
+            {moving && <animate attributeName="d" values={body} {...timing} />}
+          </path>
+        ))}
+      </g>
+      <g transform={`translate(${guard.head})`} strokeWidth="2.5">
+        {moving && (
+          <animateTransform
+            attributeName="transform"
+            type="translate"
+            values={poses.map((p) => p.head).join(';')}
+            {...timing}
+          />
+        )}
+        <path fill={accent} d="M-6 -4L-20 -7L-16 -2L-19 2L-6 0Z" />
+        <path fill={paper} d="M-9 -6H-6V-9H6V-6H9V6H6V9H-6V6H-9Z" />
+        <path fill={accent} d="M-10 -6H10V-2H-10Z" strokeWidth="1.6" />
+        <path d="M1 0v4M6 0v4" />
+      </g>
+      <g transform={`translate(${guard.grip})`}>
+        {moving && (
+          <animateTransform
+            attributeName="transform"
+            type="translate"
+            values={poses.map((p) => p.grip.join(' ')).join(';')}
+            {...timing}
+          />
+        )}
+        <g transform={`rotate(${guard.angle})`} strokeWidth="2">
+          {moving && (
+            <animateTransform
+              attributeName="transform"
+              type="rotate"
+              values={poses.map((p) => p.angle).join(';')}
+              {...timing}
             />
-          );
-        })
-      )}
-      <g className={styles.blade}>
-        <rect x="12.5" y="6.6" width="1.1" height="2.8" fill={SPRITE.o} />
-        <rect x="12.8" y="7.4" width="0.5" height="1.2" fill={SPRITE.k} />
-        <rect x="13" y="7.6" width="10.6" height="0.8" fill={SPRITE.k} />
-        <rect x="13" y="7.85" width="10.2" height="0.3" fill="#f2efe4" />
+          )}
+          <path fill={paper} d="M-5 -2H42L48 0L42 2H-5Z" />
+          <path fill={accent} d="M2 -6h4V6H2Z" />
+          <circle r="3.5" fill={paper} />
+        </g>
       </g>
     </g>
   );
 }
 
-function Spark({ at, className }) {
+function Spark({ at = 0, x = 0, y = 0 }) {
+  const keyTimes = [0, at - 0.1, at, at + 1, at + 3, 100].map((t) => t / 100).join(';');
   return (
-    <g transform={`translate(${at[0]} ${at[1]})`}>
-      <g className={`${styles.spark} ${className}`.trim()}>
-        <rect x="-1" y="-10" width="2" height="5" fill="#fff4d2" />
-        <rect x="-1" y="5" width="2" height="5" fill="#fff4d2" />
-        <rect x="-10" y="-1" width="5" height="2" fill="#ffaf01" />
-        <rect x="5" y="-1" width="5" height="2" fill="#ffaf01" />
-        <rect x="-7" y="-7" width="2" height="2" fill="#fa500f" />
-        <rect x="5" y="-7" width="2" height="2" fill="#fa500f" />
-        <rect x="-7" y="5" width="2" height="2" fill="#fa500f" />
-        <rect x="5" y="5" width="2" height="2" fill="#fa500f" />
-        <rect x="-2" y="-2" width="4" height="4" fill="#fbfbf8" />
-        <rect x="-1" y="-1" width="2" height="2" fill="#ffaf01" />
+    <g transform={`translate(${x} ${y})`}>
+      <g opacity="0">
+        <animate {...timing} attributeName="opacity" keyTimes={keyTimes} values="0;0;1;1;0;0" />
+        <animateTransform
+          {...timing}
+          attributeName="transform"
+          type="scale"
+          keyTimes={keyTimes}
+          values="0;0;1;1.25;1.6;0"
+        />
+        <path fill="#ffaf01" d="M0 -13L3 -3L11 -6L5 0L9 7L2 4L-2 12L-4 3L-12 2L-4 -2L-8 -8L-2 -5Z" />
+        <path fill={paper} d="M0 -8L2 -2L7 0L2 2L0 7L-2 2L-7 0L-2 -2Z" />
       </g>
     </g>
   );
 }
 
-/**
- * Two pixel fencers duel above the footer bands. Decorative, so it stays out of
- * the accessibility tree and respects prefers-reduced-motion through the global
- * reset.
- */
 export default function FencingScene({ className = '' }) {
+  const scene = useRef(null);
+  const [moving, setMoving] = useState(false);
+
+  useEffect(() => {
+    if (!scene.current) return;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let visible = false;
+    const update = () => setMoving(visible && !motion.matches);
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      update();
+    });
+    observer.observe(scene.current);
+    motion.addEventListener('change', update);
+    return () => {
+      observer.disconnect();
+      motion.removeEventListener('change', update);
+    };
+  }, []);
+
   return (
     <svg
+      ref={scene}
       className={`${styles.scene} ${className}`.trim()}
       viewBox="0 0 240 100"
-      role="presentation"
       aria-hidden="true"
       focusable="false"
     >
-      <g>
-        <rect x="14" y="90.8" width="212" height="2.4" fill="#101013" opacity="0.45" />
-        <rect x="14" y="90" width="212" height="1.6" fill="#fbfbf8" opacity="0.92" />
-        <rect x="116" y="92.8" width="8" height="1" fill="#fbfbf8" opacity="0.55" />
-        <rect x="22" y="92.8" width="2" height="1" fill="#fbfbf8" opacity="0.4" />
-        <rect x="216" y="92.8" width="2" height="1" fill="#fbfbf8" opacity="0.4" />
-      </g>
-
-      <g className={`${styles.fencer} ${styles.left}`}>
-        <g className={styles.bob}>
-          <Sprite />
-        </g>
-      </g>
-
-      <g className={`${styles.fencer} ${styles.right}`}>
-        <g className={styles.bob}>
-          <Sprite mirrored />
-        </g>
-      </g>
-
-      <Spark at={[142, 62]} className={styles.sparkFirst} />
-      <Spark at={[98, 62]} className={styles.sparkSecond} />
+      <path d="M14 92H226" stroke={ink} strokeWidth="3" />
+      <path d="M14 90H226" stroke={paper} strokeWidth="2" />
+      <Fencer moving={moving} />
+      <Fencer right moving={moving} />
+      {moving &&
+        duel.map(({ at, spark: [x, y] }) => (x ? <Spark key={at} at={at} x={x} y={y} /> : null))}
     </svg>
   );
 }
