@@ -11,7 +11,7 @@ export const metadata = {
 };
 
 const NOW = [
-  ['Building', 'Auto-Apply — an agent that applies to jobs unattended'],
+  ['Building', 'Formmatic — browser form filling for AI agents'],
   ['Writing', 'Ranked reviews and build notes, whenever a thing deserves one'],
   ['Reading', 'Whatever is on the shelf, plus a dangerous number of browser tabs'],
   ['Based in', 'The internet, most likely near a terminal'],

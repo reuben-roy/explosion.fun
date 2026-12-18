@@ -57,15 +57,10 @@ const personJsonLd = {
   ],
   subjectOf: {
     '@type': 'SoftwareSourceCode',
-    name: 'Auto-Apply',
-    alternateName: 'Autonomous Job-Application Agent',
-    url: 'https://explosion.fun/projects/auto-apply',
+    name: 'Formmatic',
+    url: 'https://github.com/reuben-roy/formmatic',
     author: { '@type': 'Person', name: 'Reuben Roy' },
-    programmingLanguage: 'Python',
-    applicationCategory: 'Autonomous agent',
-    runtimePlatform: ['Python 3.11', 'Ollama', 'Playwright/Patchright', 'SQLite'],
-    description:
-      'A local-first agent that applies to jobs end-to-end unattended. The model never drives the browser and never decides whether to submit — it only answers questions. Form schemas come from each ATS public API, answers resolve in trust order (profile 1.0, answer cache 0.9, local LLM structured JSON), Playwright fills deterministically, and a mean-confidence gate decides submit versus hand-to-human. ~21,700 lines of Python across 69 modules with 724 tests; supports Greenhouse, Lever, Ashby and Workday.',
+    description: 'Formmatic fills browser forms from local records and verified answers. The agent handles the questions that remain.',
   },
 };
 
@@ -201,8 +196,8 @@ export default async function CvPage() {
             <a href="/reuben-roy-cv.pdf" download className="ef-btn ef-btn--primary">
               Download PDF CV <PixelArrow size={17} />
             </a>
-            <Link href="/projects/auto-apply" className="ef-btn">
-              Auto-Apply deep dive
+            <Link href="https://github.com/reuben-roy/formmatic" className="ef-btn">
+              Formmatic on GitHub
             </Link>
             <a href="/cv.md" className="ef-btn">
               Markdown

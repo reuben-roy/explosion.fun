@@ -43,7 +43,7 @@ const FEATURES = [
     href: '/projects',
     cta: 'Browse all projects',
     scene: 'lab',
-    points: ['Auto-Apply', 'Greatness', 'Side-Track'],
+    points: ['Formmatic', 'Greatness', 'Side-Track'],
   },
   {
     index: '02',
@@ -68,7 +68,7 @@ const FEATURES = [
 ];
 
 const PREVIEW_PROJECTS = [
-  { title: 'Auto-Apply', href: '/projects/auto-apply', tag: 'Agent', scene: 'lab', tint: 'green' },
+  { title: 'Formmatic', href: 'https://github.com/reuben-roy/formmatic', tag: 'Agent', scene: 'lab', tint: 'green' },
   { title: 'Greatness', href: '/projects/greatness', tag: 'Data app', scene: 'data', tint: 'mint' },
   { title: 'YouTube Scholar', href: '/projects/youtube-scholar', tag: 'Visualisation', scene: 'write', tint: 'blue' },
   { title: 'Time Management', href: '/projects/time-management', tag: 'Dashboard', scene: 'rank', tint: 'yellow' },
