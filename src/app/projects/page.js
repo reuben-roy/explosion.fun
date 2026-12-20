@@ -114,6 +114,38 @@ const PROJECTS = [
     external: true,
   },
   {
+    title: 'Job Answer App',
+    description:
+      'Draft tailored job-application answers from résumé context and writing rules with an OpenRouter-powered assistant.',
+    href: 'https://answers.explosion.fun/',
+    tag: 'AI tool',
+    external: true,
+  },
+  {
+    title: 'Kali',
+    description:
+      'A fitness platform concept that treats physical progression like version control, with a landing page and waitlist.',
+    href: 'https://kali.aureole10.com/',
+    tag: 'Fitness platform',
+    external: true,
+  },
+  {
+    title: 'Kali-Platform',
+    description:
+      'A React Native training app with progression paths, muscle-specific fatigue tracking, and local-first data.',
+    href: 'https://github.com/reuben-roy/Kali-Platform',
+    tag: 'Mobile app',
+    external: true,
+  },
+  {
+    title: 'Ranker',
+    description:
+      'A career exploration app that maps skills, interests, and traits against a job hierarchy to surface better-fit roles.',
+    href: 'https://github.com/reuben-roy/Ranker',
+    tag: 'Career tools',
+    external: true,
+  },
+  {
     title: 'Who Got the Jobs?',
     description:
       'A decade of BLS employment data by sex, unpacking the claim that women accounted for 97.53% of the August 2026 net payroll gain.',
