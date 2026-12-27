@@ -192,7 +192,7 @@ const PROJECTS = [
   {
     title: 'Window Extension',
     description:
-      'A Chrome extension that turns the browser into a focus co-pilot, connecting Google Calendar and blocking distractions.',
+      'A Chrome extension paired with Window for Mac that negotiates scoped site access, manages focus breaks, and returns you to your saved work tab.',
     href: 'https://github.com/reuben-roy/window-extension',
     tag: 'Extension',
     external: true,
